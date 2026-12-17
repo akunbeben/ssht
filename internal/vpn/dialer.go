@@ -115,7 +115,14 @@ func resolveEndpoint(endpoint string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return addr.AddrPort().String(), nil
+	return endpointString(addr.AddrPort()), nil
+}
+
+// endpointString writes an IPv4 address in its plain form. The resolver can
+// return it IPv4-mapped (::ffff:a.b.c.d), which Linux rejects on the IPv6
+// socket WireGuard would then use.
+func endpointString(ap netip.AddrPort) string {
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String()
 }
 
 func buildUAPI(cfg *Config, resolve func(endpoint string) (string, error)) (string, error) {

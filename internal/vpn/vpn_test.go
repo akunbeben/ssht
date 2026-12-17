@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -113,6 +114,18 @@ func TestResolveEndpointKeepsIPLiterals(t *testing.T) {
 	for _, e := range []string{"203.0.113.7:51820", "[2001:db8::1]:51820"} {
 		if got, err := resolveEndpoint(e); err != nil || got != e {
 			t.Errorf("resolveEndpoint(%q) = %q, %v", e, got, err)
+		}
+	}
+}
+
+func TestEndpointStringUnmapsIPv4(t *testing.T) {
+	for in, want := range map[string]string{
+		"[::ffff:203.0.113.7]:51820": "203.0.113.7:51820",
+		"203.0.113.7:51820":          "203.0.113.7:51820",
+		"[2001:db8::1]:51820":        "[2001:db8::1]:51820",
+	} {
+		if got := endpointString(netip.MustParseAddrPort(in)); got != want {
+			t.Errorf("endpointString(%s) = %s, want %s", in, got, want)
 		}
 	}
 }
