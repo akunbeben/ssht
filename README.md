@@ -73,6 +73,7 @@ Download the raw binary for your platform from the [Latest Releases](https://git
 | / | Fuzzy search (Enter connects to the top match) |
 | Enter | Connect to server |
 | Ctrl+K or : | Action palette |
+| i | Server details (the lines under the list show the main ones) |
 | S | SCP transfer to/from server |
 | * | Toggle privacy masking |
 | o / O | Change sort (date added, name, address, last used) / Reverse sort |
@@ -89,6 +90,8 @@ Download the raw binary for your platform from the [Latest Releases](https://git
 | q | Quit |
 
 Rename or delete the current profile from the action palette.
+
+ssht uses your terminal's own text cursor and does not capture the mouse, so the cursor shape, the pointer, and text selection stay as you set them up. The wheel moves through the list in terminals that send arrow keys for it.
 
 ## Configuration & Sync
 
