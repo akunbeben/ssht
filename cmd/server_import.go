@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	stduser "os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -25,6 +26,10 @@ var (
 
 const defaultHistoryImportLimit = 10000
 
+// maxHistoryLineBytes fits long pasted commands. The scanner's 64 KB default
+// would fail the whole file on one of them.
+const maxHistoryLineBytes = 16 * 1024 * 1024
+
 var serverImportHistoryCmd = &cobra.Command{
 	Use:   "import-history",
 	Short: "Import SSH targets from shell history",
@@ -38,9 +43,16 @@ var serverImportHistoryCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		summary, err := importServersFromHistory(cfg, profileName, profile, historyPath, importHistoryLimit, !importHistoryDry)
+		entries, err := parseHistorySSH(historyPath, importHistoryLimit)
 		if err != nil {
 			return err
+		}
+		merged, summary := mergeImportedServers(profile, entries, uuid.NewString)
+		if !importHistoryDry && summary.Added > 0 {
+			cfg.Profiles[profileName] = merged
+			if err := config.Save(cfg); err != nil {
+				return err
+			}
 		}
 
 		fmt.Fprintf(cmd.OutOrStdout(), "history: %s\n", historyPath)
@@ -75,23 +87,16 @@ type historyImportSummary struct {
 	Skipped int
 }
 
-func findHistoryCandidates(cfg *config.Config, profileName string) ([]importedServer, error) {
-	profile, ok := cfg.Profiles[profileName]
-	if !ok {
-		return nil, fmt.Errorf("profile %q not found", profileName)
-	}
-
+// readHistoryEntries collects the SSH targets from every known shell history
+// file, newest first within each file, without duplicates.
+func readHistoryEntries() []importedServer {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return nil, nil
+		return nil
 	}
-
-	allEntries := make([]importedServer, 0)
+	var all []importedServer
 	seen := map[string]struct{}{}
 	for _, path := range allHistoryCandidates(home) {
-		if _, err := os.Stat(path); err != nil {
-			continue
-		}
 		entries, err := parseHistorySSH(path, 0)
 		if err != nil {
 			continue
@@ -102,125 +107,72 @@ func findHistoryCandidates(cfg *config.Config, profileName string) ([]importedSe
 				continue
 			}
 			seen[key] = struct{}{}
-			allEntries = append(allEntries, e)
+			all = append(all, e)
 		}
 	}
+	return all
+}
 
-	if len(allEntries) == 0 {
-		return nil, nil
-	}
-
-	// Filter out already existing or skipped
-	existingByEndpoint := make(map[string]struct{}, len(profile.Servers))
+// knownEndpoints returns the endpoints import must skip: servers already in
+// the profile and the ones the user removed or declined.
+func knownEndpoints(profile config.Profile) map[string]struct{} {
+	known := make(map[string]struct{}, len(profile.Servers)+len(profile.ImportExceptions))
 	for _, s := range profile.Servers {
 		port := s.Port
 		if port == 0 {
 			port = 22
 		}
-		existingByEndpoint[endpointKey(s.User, s.Host, port)] = struct{}{}
+		known[endpointKey(s.User, s.Host, port)] = struct{}{}
 	}
-
-	exceptions := make(map[string]struct{}, len(profile.ImportExceptions))
 	for _, ex := range profile.ImportExceptions {
-		exceptions[ex] = struct{}{}
+		known[ex] = struct{}{}
 	}
-
-	candidates := make([]importedServer, 0)
-	for _, e := range allEntries {
-		key := endpointKey(e.User, e.Host, e.Port)
-		if _, ok := existingByEndpoint[key]; ok {
-			continue
-		}
-		if _, ok := exceptions[key]; ok {
-			continue
-		}
-		candidates = append(candidates, e)
-	}
-
-	return candidates, nil
+	return known
 }
 
-func skipImportedServers(cfg *config.Config, profileName string, entries []importedServer) error {
-	profile, ok := cfg.Profiles[profileName]
-	if !ok {
-		return fmt.Errorf("profile %q not found", profileName)
-	}
-
+// newCandidates returns the entries that the profile does not know yet.
+func newCandidates(profile config.Profile, entries []importedServer) []importedServer {
+	known := knownEndpoints(profile)
+	var out []importedServer
 	for _, e := range entries {
-		key := endpointKey(e.User, e.Host, e.Port)
-		found := false
-		for _, ex := range profile.ImportExceptions {
-			if ex == key {
-				found = true
-				break
-			}
+		if _, ok := known[endpointKey(e.User, e.Host, e.Port)]; !ok {
+			out = append(out, e)
 		}
-		if !found {
+	}
+	return out
+}
+
+// addImportExceptions returns the profile with entries on its skip list.
+func addImportExceptions(profile config.Profile, entries []importedServer) config.Profile {
+	profile.ImportExceptions = slices.Clone(profile.ImportExceptions)
+	for _, e := range entries {
+		if key := endpointKey(e.User, e.Host, e.Port); !slices.Contains(profile.ImportExceptions, key) {
 			profile.ImportExceptions = append(profile.ImportExceptions, key)
 		}
 	}
-
-	cfg.Profiles[profileName] = profile
-	return config.Save(cfg)
+	return profile
 }
 
-func importServersFromHistory(
-	cfg *config.Config,
-	profileName string,
-	profile config.Profile,
-	historyPath string,
-	limit int,
-	save bool,
-) (historyImportSummary, error) {
-	entries, err := parseHistorySSH(historyPath, limit)
-	if err != nil {
-		return historyImportSummary{}, err
-	}
-	if len(entries) == 0 {
-		return historyImportSummary{}, nil
-	}
-
-	return mergeImportedServers(cfg, profileName, profile, entries, save)
-}
-
-func mergeImportedServers(
-	cfg *config.Config,
-	profileName string,
-	profile config.Profile,
-	entries []importedServer,
-	save bool,
-) (historyImportSummary, error) {
-	existingByName := make(map[string]struct{}, len(profile.Servers))
-	existingByEndpoint := make(map[string]struct{}, len(profile.Servers))
+// mergeImportedServers returns the profile with the unknown entries added as
+// servers. newID supplies the server IDs.
+func mergeImportedServers(profile config.Profile, entries []importedServer, newID func() string) (config.Profile, historyImportSummary) {
+	names := make(map[string]struct{}, len(profile.Servers))
 	for _, s := range profile.Servers {
-		existingByName[s.Name] = struct{}{}
-		port := s.Port
-		if port == 0 {
-			port = 22
-		}
-		key := endpointKey(s.User, s.Host, port)
-		existingByEndpoint[key] = struct{}{}
+		names[s.Name] = struct{}{}
 	}
-
-	exceptions := make(map[string]struct{}, len(profile.ImportExceptions))
-	for _, ex := range profile.ImportExceptions {
-		exceptions[ex] = struct{}{}
-	}
+	known := knownEndpoints(profile)
+	profile.Servers = slices.Clone(profile.Servers)
 
 	summary := historyImportSummary{Parsed: len(entries)}
 	for _, e := range entries {
 		key := endpointKey(e.User, e.Host, e.Port)
-		if _, ok := existingByEndpoint[key]; ok {
+		if _, ok := known[key]; ok {
 			summary.Skipped++
 			continue
 		}
-		if _, ok := exceptions[key]; ok {
-			summary.Skipped++
-			continue
-		}
-		name := uniqueServerName(deriveServerName(e), existingByName)
-		s := config.Server{
-			ID:      uuid.NewString(),
+		name := uniqueServerName(deriveServerName(e), names)
+		profile.Servers = append(profile.Servers, config.Server{
+			ID:      newID(),
 			Name:    name,
 			Host:    e.Host,
 			Port:    e.Port,
@@ -228,20 +180,12 @@ func mergeImportedServers(
 			KeyPath: e.KeyPath,
 			Tags:    []string{"imported", "history"},
 			Note:    "imported from shell history",
-		}
-		profile.Servers = append(profile.Servers, s)
-		existingByName[name] = struct{}{}
-		existingByEndpoint[key] = struct{}{}
+		})
+		names[name] = struct{}{}
+		known[key] = struct{}{}
 		summary.Added++
 	}
-
-	if save && summary.Added > 0 {
-		cfg.Profiles[profileName] = profile
-		if err := config.Save(cfg); err != nil {
-			return historyImportSummary{}, err
-		}
-	}
-	return summary, nil
+	return profile, summary
 }
 
 func resolveHistoryPath(custom string) (string, error) {
@@ -357,6 +301,7 @@ func parseHistorySSH(path string, limit int) ([]importedServer, error) {
 
 	lines := make([]string, 0, 4096)
 	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), maxHistoryLineBytes)
 	for sc.Scan() {
 		lines = append(lines, sc.Text())
 	}
@@ -504,7 +449,7 @@ func normalizeTarget(target string, res importedServer) (importedServer, bool) {
 		}
 	}
 	host = strings.Trim(host, "[]")
-	if host == "" {
+	if host == "" || res.Port < 1 || res.Port > 65535 {
 		return importedServer{}, false
 	}
 	if user == "" {

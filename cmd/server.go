@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -19,11 +20,10 @@ var serverListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List servers in active profile",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, profileName, profile, err := loadActiveProfile()
+		_, profileName, profile, err := loadActiveProfile()
 		if err != nil {
 			return err
 		}
-		_ = cfg
 		fmt.Fprintf(cmd.OutOrStdout(), "profile: %s\n", profileName)
 		for _, s := range profile.Servers {
 			port := s.Port
@@ -62,8 +62,11 @@ var serverAddCmd = &cobra.Command{
 				return fmt.Errorf("server name %q already exists in profile %q", addName, profileName)
 			}
 		}
-		if addPort <= 0 {
+		if addPort == 0 {
 			addPort = 22
+		}
+		if addPort < 1 || addPort > 65535 {
+			return fmt.Errorf("--port must be a number from 1 to 65535")
 		}
 		tags := []string{}
 		if addTags != "" {
@@ -86,7 +89,7 @@ var serverAddCmd = &cobra.Command{
 		})
 
 		exKey := fmt.Sprintf("%s@%s:%d", addUser, addHost, addPort)
-		profile.ImportExceptions = removeStr(profile.ImportExceptions, exKey)
+		profile.ImportExceptions = slices.DeleteFunc(profile.ImportExceptions, func(k string) bool { return k == exKey })
 
 		cfg.Profiles[profileName] = profile
 		return config.Save(cfg)
@@ -122,7 +125,7 @@ var serverRemoveCmd = &cobra.Command{
 			port = 22
 		}
 		exKey := fmt.Sprintf("%s@%s:%d", removedServer.User, removedServer.Host, port)
-		if !containsStr(profile.ImportExceptions, exKey) {
+		if !slices.Contains(profile.ImportExceptions, exKey) {
 			profile.ImportExceptions = append(profile.ImportExceptions, exKey)
 		}
 
@@ -151,13 +154,9 @@ func loadActiveProfile() (*config.Config, string, config.Profile, error) {
 	if err != nil {
 		return nil, "", config.Profile{}, err
 	}
-	profileName := profileFlag
-	if profileName == "" {
-		profileName = cfg.LastProfile
-	}
-	profile, ok := cfg.Profiles[profileName]
-	if !ok {
-		return nil, "", config.Profile{}, fmt.Errorf("profile %q not found", profileName)
+	profileName, err := resolveProfile(cfg, profileFlag)
+	if err != nil {
+		return nil, "", config.Profile{}, err
 	}
 	if cfg.LastProfile != profileName {
 		cfg.LastProfile = profileName
@@ -165,24 +164,5 @@ func loadActiveProfile() (*config.Config, string, config.Profile, error) {
 			return nil, "", config.Profile{}, err
 		}
 	}
-	return cfg, profileName, profile, nil
-}
-
-func containsStr(slice []string, s string) bool {
-	for _, v := range slice {
-		if v == s {
-			return true
-		}
-	}
-	return false
-}
-
-func removeStr(slice []string, s string) []string {
-	result := make([]string, 0, len(slice))
-	for _, v := range slice {
-		if v != s {
-			result = append(result, v)
-		}
-	}
-	return result
+	return cfg, profileName, cfg.Profiles[profileName], nil
 }

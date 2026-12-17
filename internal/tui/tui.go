@@ -67,8 +67,10 @@ type model struct {
 }
 
 // Run starts the TUI on the given profile and returns the chosen action.
-func Run(cfg *config.Config, profileName string) (Action, error) {
+// selectID puts the cursor back on that server, if the profile still has it.
+func Run(cfg *config.Config, profileName, selectID string) (Action, error) {
 	m := newModel(cfg, profileName)
+	m.selectID(selectID)
 	if _, err := tea.NewProgram(m, tea.WithAltScreen()).Run(); err != nil {
 		return Action{}, err
 	}

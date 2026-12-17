@@ -75,10 +75,7 @@ var profileDeleteCmd = &cobra.Command{
 		}
 		delete(cfg.Profiles, name)
 		if cfg.LastProfile == name {
-			for next := range cfg.Profiles {
-				cfg.LastProfile = next
-				break
-			}
+			cfg.LastProfile = sortedProfileNames(cfg)[0]
 		}
 		return config.Save(cfg)
 	},

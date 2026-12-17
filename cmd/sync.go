@@ -78,20 +78,14 @@ var syncPushCmd = &cobra.Command{
 		}
 
 		status, _ := exec.Command("git", "-C", dir, "status", "--porcelain").Output()
-		if len(status) == 0 {
-			fmt.Println("Everything up-to-date")
-			return nil
+		if len(status) > 0 {
+			if err := runGit(dir, "commit", "-m", syncCommitMessage("update configuration", time.Now())); err != nil {
+				return err
+			}
 		}
 
-		hostname, _ := os.Hostname()
-		if hostname == "" {
-			hostname = "unknown-device"
-		}
-		msg := fmt.Sprintf("ssht: update configuration from %s at %s", hostname, time.Now().Format("2006-01-02 15:04:05"))
-		if err := runGit(dir, "commit", "-m", msg); err != nil {
-			return err
-		}
-
+		// Push even with nothing new to commit: an earlier auto sync may have
+		// committed while the remote was unreachable.
 		branch := getRemoteBranch(dir)
 		if err := runGit(dir, "push", "origin", "HEAD:"+branch); err != nil {
 			return fmt.Errorf("failed to push: %w", err)
@@ -133,7 +127,7 @@ var syncPullCmd = &cobra.Command{
 		} else {
 			if err := runGit(dir, "pull", "--rebase", "--autostash", "origin", branch); err != nil {
 				_ = runGit(dir, "rebase", "--abort")
-				return fmt.Errorf("failed to pull (rebase conflict). Please resolve manualy in %s", dir)
+				return fmt.Errorf("failed to pull (rebase conflict). Please resolve manually in %s", dir)
 			}
 		}
 
