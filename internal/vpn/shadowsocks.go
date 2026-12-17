@@ -25,6 +25,8 @@ type ssConfig struct {
 	Server   string
 }
 
+// parseSSUri accepts ss://method:password@host:port and the SIP002 form,
+// where method:password is base64 encoded.
 func parseSSUri(uri string) (*ssConfig, error) {
 	if !strings.HasPrefix(uri, "ss://") {
 		return nil, fmt.Errorf("invalid shadowsocks uri")
@@ -32,52 +34,47 @@ func parseSSUri(uri string) (*ssConfig, error) {
 
 	u, err := url.Parse(uri)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("invalid shadowsocks uri") // url errors repeat the password
+	}
+	if u.Hostname() == "" || u.Port() == "" {
+		return nil, fmt.Errorf("shadowsocks uri needs a server host and port")
+	}
+	cfg := &ssConfig{Server: u.Host}
+
+	if password, ok := u.User.Password(); ok {
+		cfg.Method, cfg.Password = u.User.Username(), password
+		return cfg, nil
 	}
 
-	cfg := &ssConfig{
-		Server: u.Host,
-	}
-
-	userInfo := u.User.String()
+	userInfo := u.User.Username()
 	if userInfo == "" {
-		// Base64 encoded user info might be in the host part for some old URIs
-		// but standard ones have it in the user part.
-		// If user part is empty, check if host contains base64
 		return nil, fmt.Errorf("missing user info in shadowsocks uri")
 	}
-
-	decodedUserInfo, err := base64.RawURLEncoding.DecodeString(userInfo)
+	decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(userInfo, "="))
 	if err != nil {
-		// Try standard base64 if raw url encoding fails
-		decodedUserInfo, err = base64.StdEncoding.DecodeString(userInfo)
-		if err != nil {
-			// If both fail, assume it's NOT base64 encoded (plain text)
-			decodedUserInfo = []byte(userInfo)
-		}
+		decoded, err = base64.RawStdEncoding.DecodeString(strings.TrimRight(userInfo, "="))
 	}
-
-	parts := strings.SplitN(string(decodedUserInfo), ":", 2)
-	if len(parts) != 2 {
-		return nil, fmt.Errorf("invalid user info format")
+	method, password, ok := strings.Cut(string(decoded), ":")
+	if err != nil || !ok {
+		return nil, fmt.Errorf("invalid user info in shadowsocks uri")
 	}
-
-	cfg.Method = parts[0]
-	cfg.Password = parts[1]
-
+	cfg.Method, cfg.Password = method, password
 	return cfg, nil
 }
 
 func DialShadowsocks(confPath, host string, port int) (net.Conn, error) {
-	// For now, confPath is the URI directly as specified in the plan
 	cfg, err := parseSSUri(confPath)
 	if err != nil {
 		return nil, err
 	}
-
-	c, err := net.Dial("tcp", cfg.Server)
+	req, err := socksAddr(host, port)
 	if err != nil {
 		return nil, err
+	}
+
+	c, err := net.DialTimeout("tcp", cfg.Server, dialTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("connect to shadowsocks server: %w", err)
 	}
 
 	ssConn, err := newSSConn(c, cfg.Method, cfg.Password)
@@ -86,23 +83,7 @@ func DialShadowsocks(confPath, host string, port int) (net.Conn, error) {
 		return nil, err
 	}
 
-	// Send target address (ShadowSocks protocol)
-	// Type: 3 (Domain Name)
-	targetHost := host
-	targetPort := uint16(port)
-
-	var req []byte
-	if ip := net.ParseIP(targetHost); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
-			req = append([]byte{1}, ip4...)
-		} else {
-			req = append([]byte{4}, ip.To16()...)
-		}
-	} else {
-		req = append([]byte{3, byte(len(targetHost))}, []byte(targetHost)...)
-	}
-	req = append(req, byte(targetPort>>8), byte(targetPort))
-
+	// The stream starts with the target address.
 	if _, err := ssConn.Write(req); err != nil {
 		ssConn.Close()
 		return nil, err
@@ -283,19 +264,13 @@ func (r *aeadWriter) Write(b []byte) (int, error) {
 			payloadLen = 0x3FFF
 		}
 
-		// Write length
+		// Sealed length, then sealed payload, sent as one packet.
 		lenBuf := []byte{byte(payloadLen >> 8), byte(payloadLen)}
-		sealedLen := r.aead.Seal(nil, r.nonce, lenBuf, nil)
+		frame := r.aead.Seal(make([]byte, 0, 2+payloadLen+2*r.aead.Overhead()), r.nonce, lenBuf, nil)
 		incrementNonce(r.nonce)
-		if _, err := r.conn.Write(sealedLen); err != nil {
-			return written, err
-		}
-
-		// Write payload
-		chunk := b[written : written+payloadLen]
-		sealedPayload := r.aead.Seal(nil, r.nonce, chunk, nil)
+		frame = r.aead.Seal(frame, r.nonce, b[written:written+payloadLen], nil)
 		incrementNonce(r.nonce)
-		if _, err := r.conn.Write(sealedPayload); err != nil {
+		if _, err := r.conn.Write(frame); err != nil {
 			return written, err
 		}
 		written += payloadLen

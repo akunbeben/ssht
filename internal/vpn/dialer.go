@@ -1,7 +1,6 @@
 package vpn
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -16,10 +15,16 @@ import (
 	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
+// defaultWireguardMTU is what wg-quick uses when the config sets none.
+const defaultWireguardMTU = 1420
+
 func keyToHex(key string) (string, error) {
 	b, err := base64.StdEncoding.DecodeString(key)
 	if err != nil {
 		return "", err
+	}
+	if len(b) != 32 {
+		return "", fmt.Errorf("key must be 32 bytes, got %d", len(b))
 	}
 	return hex.EncodeToString(b), nil
 }
@@ -39,25 +44,6 @@ func Dial(vpnType, confPath, host string, port int) (net.Conn, error) {
 	}
 }
 
-func DialWireguard(confPath, host string, port int) (net.Conn, error) {
-	dev, tnet, err := newWireguardNet(confPath)
-	if err != nil {
-		return nil, err
-	}
-
-	target := fmt.Sprintf("%s:%d", host, port)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	conn, err := tnet.DialContext(ctx, "tcp", target)
-	if err != nil {
-		dev.Close()
-		return nil, fmt.Errorf("dial %s: %w", target, err)
-	}
-
-	return &lazyClosingConn{Conn: conn, dev: dev}, nil
-}
-
 func newWireguardNet(confPath string) (*device.Device, *netstack.Net, error) {
 	confPath, err := config.ExpandHome(confPath)
 	if err != nil {
@@ -75,14 +61,18 @@ func newWireguardNet(confPath string) (*device.Device, *netstack.Net, error) {
 	}
 	dnsIPs := parseAddresses(cfg.DNS, false)
 
-	tun, tnet, err := netstack.CreateNetTUN(localIPs, dnsIPs, cfg.MTU)
+	mtu := cfg.MTU
+	if mtu <= 0 {
+		mtu = defaultWireguardMTU
+	}
+	tun, tnet, err := netstack.CreateNetTUN(localIPs, dnsIPs, mtu)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create netstack: %w", err)
 	}
 
 	dev := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
 
-	uapi, err := buildUAPI(cfg)
+	uapi, err := buildUAPI(cfg, resolveEndpoint)
 	if err != nil {
 		dev.Close()
 		return nil, nil, err
@@ -116,38 +106,76 @@ func parseAddresses(addrs []string, stripMask bool) []netip.Addr {
 	return res
 }
 
-func buildUAPI(cfg *Config) (string, error) {
+// resolveEndpoint turns host:port into ip:port, which is all WireGuard accepts.
+func resolveEndpoint(endpoint string) (string, error) {
+	if _, err := netip.ParseAddrPort(endpoint); err == nil {
+		return endpoint, nil
+	}
+	addr, err := net.ResolveUDPAddr("udp", endpoint)
+	if err != nil {
+		return "", err
+	}
+	return addr.AddrPort().String(), nil
+}
+
+func buildUAPI(cfg *Config, resolve func(endpoint string) (string, error)) (string, error) {
 	privHex, err := keyToHex(cfg.PrivateKey)
 	if err != nil {
-		return "", fmt.Errorf("invalid private key: %w", err)
+		return "", fmt.Errorf("invalid PrivateKey: %w", err)
 	}
-	uapi := fmt.Sprintf("private_key=%s\n", privHex)
+	if len(cfg.Peers) == 0 {
+		return "", fmt.Errorf("no [Peer] section")
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "private_key=%s\n", privHex)
 	for _, p := range cfg.Peers {
 		pubHex, err := keyToHex(p.PublicKey)
 		if err != nil {
-			continue
+			return "", fmt.Errorf("invalid peer PublicKey %q: %w", p.PublicKey, err)
 		}
-		uapi += fmt.Sprintf("public_key=%s\n", pubHex)
+		fmt.Fprintf(&b, "public_key=%s\n", pubHex)
+		if p.PresharedKey != "" {
+			pskHex, err := keyToHex(p.PresharedKey)
+			if err != nil {
+				return "", fmt.Errorf("invalid peer PresharedKey: %w", err)
+			}
+			fmt.Fprintf(&b, "preshared_key=%s\n", pskHex)
+		}
 		if p.Endpoint != "" {
-			uapi += fmt.Sprintf("endpoint=%s\n", p.Endpoint)
+			endpoint, err := resolve(p.Endpoint)
+			if err != nil {
+				return "", fmt.Errorf("resolve Endpoint %q: %w", p.Endpoint, err)
+			}
+			fmt.Fprintf(&b, "endpoint=%s\n", endpoint)
 		}
 		if p.PersistentKeepalive > 0 {
-			uapi += fmt.Sprintf("persistent_keepalive_interval=%d\n", p.PersistentKeepalive)
+			fmt.Fprintf(&b, "persistent_keepalive_interval=%d\n", p.PersistentKeepalive)
 		}
 		for _, a := range p.AllowedIPs {
-			uapi += fmt.Sprintf("allowed_ip=%s\n", a)
+			fmt.Fprintf(&b, "allowed_ip=%s\n", a)
 		}
 	}
-	return uapi, nil
+	return b.String(), nil
 }
 
-type lazyClosingConn struct {
-	net.Conn
-	dev *device.Device
-}
+// dialTimeout bounds how long a proxy server may take to accept a connection.
+const dialTimeout = 30 * time.Second
 
-func (c *lazyClosingConn) Close() error {
-	err := c.Conn.Close()
-	c.dev.Close()
-	return err
+// socksAddr encodes host:port in the SOCKS5 address form that ShadowSocks and
+// Trojan both use.
+func socksAddr(host string, port int) ([]byte, error) {
+	var addr []byte
+	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			addr = append([]byte{1}, ip4...)
+		} else {
+			addr = append([]byte{4}, ip.To16()...)
+		}
+	} else {
+		if len(host) == 0 || len(host) > 255 {
+			return nil, fmt.Errorf("host name must be 1-255 bytes")
+		}
+		addr = append([]byte{3, byte(len(host))}, host...)
+	}
+	return append(addr, byte(port>>8), byte(port)), nil
 }

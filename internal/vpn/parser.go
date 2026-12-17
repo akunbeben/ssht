@@ -18,6 +18,7 @@ type Config struct {
 
 type PeerConfig struct {
 	PublicKey           string
+	PresharedKey        string
 	AllowedIPs          []string
 	Endpoint            string
 	PersistentKeepalive int
@@ -55,6 +56,7 @@ func ParseConfig(path string) (*Config, error) {
 	}
 	return cfg, nil
 }
+
 func (cfg *Config) processSection(line string) (bool, *PeerConfig) {
 	if strings.EqualFold(line, "[Interface]") {
 		return true, nil
@@ -98,6 +100,8 @@ func (p *PeerConfig) processPeerLine(key, val string) {
 	switch {
 	case strings.EqualFold(key, "PublicKey"):
 		p.PublicKey = val
+	case strings.EqualFold(key, "PresharedKey"):
+		p.PresharedKey = val
 	case strings.EqualFold(key, "AllowedIPs"):
 		p.AllowedIPs = splitValue(val)
 	case strings.EqualFold(key, "Endpoint"):

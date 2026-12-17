@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -29,7 +30,8 @@ var vpnDialCmd = &cobra.Command{
 			return fmt.Errorf("missing required flags")
 		}
 
-		conn, err := vpn.Dial(vpnType, conf, host, port)
+		// ssh passes a bare address, but a saved host may carry IPv6 brackets.
+		conn, err := vpn.Dial(vpnType, conf, strings.Trim(host, "[]"), port)
 		if err != nil {
 			return err
 		}

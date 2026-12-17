@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,8 +28,20 @@ func DialSharedWireguard(confPath, host string, port int) (net.Conn, error) {
 		return nil, err
 	}
 
-	if conn, err := dialWireguardHub(confPath, host, port); err == nil {
-		return conn, nil
+	// A running hub answers for the target itself. Only start a new hub when
+	// none is reachable.
+	conn, err := dialWireguardHub(confPath, host, port)
+	if !errors.Is(err, errHubUnreachable) {
+		return conn, err
+	}
+
+	// The hub runs detached, so report a broken config here where ssh shows it.
+	cfg, err := ParseConfig(confPath)
+	if err != nil {
+		return nil, fmt.Errorf("WireGuard config: %w", err)
+	}
+	if _, err := buildUAPI(cfg, func(endpoint string) (string, error) { return endpoint, nil }); err != nil {
+		return nil, fmt.Errorf("WireGuard config %s: %w", confPath, err)
 	}
 
 	if err := startWireguardHub(confPath); err != nil {
@@ -36,18 +49,21 @@ func DialSharedWireguard(confPath, host string, port int) (net.Conn, error) {
 	}
 
 	deadline := time.Now().Add(5 * time.Second)
-	var lastErr error
-	for time.Now().Before(deadline) {
+	for {
 		conn, err := dialWireguardHub(confPath, host, port)
-		if err == nil {
-			return conn, nil
+		if !errors.Is(err, errHubUnreachable) {
+			return conn, err
 		}
-		lastErr = err
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("start WireGuard hub: %w", err)
+		}
 		time.Sleep(100 * time.Millisecond)
 	}
-
-	return nil, fmt.Errorf("connect to WireGuard hub: %w", lastErr)
 }
+
+// errHubUnreachable means no hub is listening yet. Any other dial error comes
+// from the hub and describes the target.
+var errHubUnreachable = errors.New("WireGuard hub is not running")
 
 func RunWireguardHub(confPath string) error {
 	confPath, err := config.ExpandHome(confPath)
@@ -137,23 +153,23 @@ func dialWireguardHub(confPath, host string, port int) (net.Conn, error) {
 
 	conn, err := net.DialTimeout("unix", socketPath, time.Second)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errHubUnreachable, err)
 	}
 
-	if _, err := fmt.Fprintf(conn, "%s:%d\n", host, port); err != nil {
+	if _, err := fmt.Fprintf(conn, "%s\n", net.JoinHostPort(host, strconv.Itoa(port))); err != nil {
 		conn.Close()
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errHubUnreachable, err)
 	}
 
 	status := []byte{1}
 	if _, err := io.ReadFull(conn, status); err != nil {
 		conn.Close()
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errHubUnreachable, err)
 	}
 	if status[0] != 0 {
 		msg, _ := io.ReadAll(conn)
 		conn.Close()
-		return nil, errors.New(strings.TrimSpace(string(msg)))
+		return nil, fmt.Errorf("dial %s through WireGuard: %s", net.JoinHostPort(host, strconv.Itoa(port)), strings.TrimSpace(string(msg)))
 	}
 
 	return conn, nil

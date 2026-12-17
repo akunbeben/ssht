@@ -16,11 +16,11 @@ func DialTrojan(confPath, host string, port int) (net.Conn, error) {
 	// For now, confPath is the URI directly
 	u, err := url.Parse(confPath)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("invalid trojan uri") // url errors repeat the password
 	}
 
-	if u.Scheme != "trojan" {
-		return nil, fmt.Errorf("invalid trojan uri")
+	if u.Scheme != "trojan" || u.Hostname() == "" || u.User.Username() == "" {
+		return nil, fmt.Errorf("trojan config must look like trojan://password@host:port")
 	}
 
 	password := u.User.Username()
@@ -39,26 +39,19 @@ func DialTrojan(confPath, host string, port int) (net.Conn, error) {
 		tlsConfig.ServerName = serverHost
 	}
 
-	c, err := tls.Dial("tcp", net.JoinHostPort(serverHost, serverPort), tlsConfig)
+	addr, err := socksAddr(host, port)
 	if err != nil {
 		return nil, err
+	}
+
+	c, err := tls.DialWithDialer(&net.Dialer{Timeout: dialTimeout}, "tcp", net.JoinHostPort(serverHost, serverPort), tlsConfig)
+	if err != nil {
+		return nil, fmt.Errorf("connect to trojan server: %w", err)
 	}
 
 	h := sha256.New()
 	h.Write([]byte(password))
 	passwordHash := hex.EncodeToString(h.Sum(nil))
-
-	var addr []byte
-	if ip := net.ParseIP(host); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
-			addr = append([]byte{1}, ip4...)
-		} else {
-			addr = append([]byte{4}, ip.To16()...)
-		}
-	} else {
-		addr = append([]byte{3, byte(len(host))}, []byte(host)...)
-	}
-	addr = append(addr, byte(port>>8), byte(port))
 
 	header := make([]byte, 0, 56+2+1+len(addr)+2)
 	header = append(header, []byte(passwordHash)...)

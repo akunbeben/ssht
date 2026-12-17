@@ -27,19 +27,3 @@ func DialOpenVPN(confPath, host string, port int) (net.Conn, error) {
 
 	return nil, fmt.Errorf("openvpn support is currently limited to system-wide connection via 'sudo openvpn --config %s'", expanded)
 }
-
-func OpenVpnUp(confPath string) error {
-	expanded, err := config.ExpandHome(confPath)
-	if err != nil {
-		return err
-	}
-	bin := findBin("openvpn")
-	cmd := exec.Command("sudo", bin, "--config", expanded, "--daemon")
-	return cmd.Run()
-}
-
-func OpenVpnDown() error {
-	// This is tricky as we need to find the specific PID.
-	// Simplified:
-	return exec.Command("sudo", "killall", "openvpn").Run()
-}
