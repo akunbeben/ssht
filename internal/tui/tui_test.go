@@ -215,3 +215,42 @@ func TestKeyInstallSavesKeyOnlyAfterVerify(t *testing.T) {
 		t.Fatalf("KeyPath = %q, want /keys/id_ed25519", got)
 	}
 }
+
+func TestSystemVPNToggleNeedsWireGuard(t *testing.T) {
+	m := testModel(t)
+	p := m.profile()
+	p.VPN = &config.VPNConf{Type: "ss", ConfPath: "ss://aes-256-gcm:pw@1.2.3.4:8388"}
+	m.cfg.Profiles["work"] = p
+
+	press(m, "V")
+	if m.action.Type != ActionNone || m.statusKind != statusInfo || !strings.Contains(m.status, "shadowsocks") {
+		t.Fatalf("action=%v status=%q", m.action.Type, m.status)
+	}
+}
+
+func TestSelectIDRestoresCursor(t *testing.T) {
+	m := testModel(t)
+	m.selectID("2")
+	if s, _ := m.selected(); s.ID != "2" {
+		t.Fatalf("selected %+v", s)
+	}
+	m.selectID("gone")
+	if s, ok := m.selected(); !ok || s.ID != "2" {
+		t.Fatalf("an unknown id must keep a valid cursor, got %+v", s)
+	}
+}
+
+func TestHelpListsEveryCommand(t *testing.T) {
+	m := testModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	press(m, "?")
+	view := ansi.Strip(m.View())
+	for _, c := range m.commands() {
+		if c.binding.Help().Desc == keys.Help.Help().Desc {
+			continue
+		}
+		if !strings.Contains(view, c.binding.Help().Desc) {
+			t.Errorf("help does not list %q (%s)", c.name, c.binding.Help().Desc)
+		}
+	}
+}

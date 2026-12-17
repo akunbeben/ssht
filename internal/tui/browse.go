@@ -143,6 +143,9 @@ func (m *model) toggleSystemVPN() tea.Cmd {
 	if m.profile().VPN == nil {
 		return m.setStatus(statusInfo, "This profile has no VPN. Press v to set one.")
 	}
+	if t := normalizeVPNType(m.profile().VPN.Type); t != "wireguard" {
+		return m.setStatus(statusInfo, "System VPN needs a WireGuard profile. SSH already goes through "+t+".")
+	}
 	if !vpn.HasWgQuick() {
 		return m.setStatus(statusErr, "wg-quick not found. Install wireguard-tools first.")
 	}

@@ -119,7 +119,7 @@ func (d *helpDialog) view(m *model, w, _ int) string {
 	hm.Width = w
 	return hm.FullHelpView([][]key.Binding{
 		{keys.Up, keys.Down, keys.Top, keys.Bottom, keys.PageUp, keys.PageDown, keys.Search, keys.Clear},
-		{keys.Connect, keys.SCP, keys.Add, keys.Edit, keys.Copy, keys.Move, keys.Delete},
+		{keys.Connect, keys.SCP, keys.Add, keys.Edit, keys.Copy, keys.Move, keys.Delete, keys.Install},
 		{keys.Profiles, keys.VPN, keys.VPNToggle, keys.Keys, keys.Sort, keys.SortDir, keys.Privacy, keys.Actions, keys.Quit},
 	})
 }
