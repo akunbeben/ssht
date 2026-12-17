@@ -82,6 +82,11 @@ func Connect(s config.Server, vpn *config.VPNConf, privacyMode bool) error {
 	if !sshFailed(err) {
 		return nil
 	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		// ssh has already printed the reason.
+		return errors.New("ssh could not connect")
+	}
 	return err
 }
 
