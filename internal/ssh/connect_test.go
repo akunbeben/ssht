@@ -1,6 +1,7 @@
 package ssh
 
 import (
+	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
@@ -71,5 +72,43 @@ func TestBuildSCPArgsRequiresPaths(t *testing.T) {
 	}
 	if _, err := BuildSCPArgs(server, nil, "/tmp/file", "", false); err == nil {
 		t.Fatal("expected missing local path error")
+	}
+}
+
+func TestProxyCommandEscapesPercent(t *testing.T) {
+	server := config.Server{Host: "10.0.0.12", User: "root"}
+	vpn := &config.VPNConf{Type: "shadowsocks", ConfPath: "ss://aes-256-gcm:p%40ss@1.2.3.4:8388"}
+
+	args, err := BuildArgs(server, vpn, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "p%%40ss") {
+		t.Fatalf("literal %% in the VPN config is not doubled: %s", joined)
+	}
+	if !strings.Contains(joined, "--host '%h' --port '%p'") && !strings.Contains(joined, `--host "%h" --port "%p"`) {
+		t.Fatalf("ssh tokens must stay single: %s", joined)
+	}
+}
+
+func TestSSHFailedOnlyForSSHErrors(t *testing.T) {
+	exit := func(code string) error { return exec.Command("sh", "-c", "exit "+code).Run() }
+	for code, want := range map[string]bool{"0": false, "1": false, "130": false, "255": true} {
+		if got := sshFailed(exit(code)); got != want {
+			t.Errorf("exit %s: sshFailed = %v, want %v", code, got, want)
+		}
+	}
+	if !sshFailed(exec.ErrNotFound) {
+		t.Error("a start error must count as a failure")
+	}
+}
+
+func TestKnownHostsName(t *testing.T) {
+	if got := knownHostsName(config.Server{Host: "h"}); got != "h" {
+		t.Errorf("default port: %q", got)
+	}
+	if got := knownHostsName(config.Server{Host: "h", Port: 2222}); got != "[h]:2222" {
+		t.Errorf("custom port: %q", got)
 	}
 }

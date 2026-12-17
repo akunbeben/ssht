@@ -2,14 +2,14 @@ package ssh
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
-
-	"runtime"
 
 	"github.com/akunbeben/ssht/internal/config"
 )
@@ -75,83 +75,69 @@ func BuildSCPArgs(s config.Server, vpn *config.VPNConf, remotePath, localPath st
 	return append(args, remote, localPath), nil
 }
 
+// Connect runs an interactive ssh session. A remote shell that ends with a
+// non-zero status is not a connection failure.
 func Connect(s config.Server, vpn *config.VPNConf, privacyMode bool) error {
-	return connectWithRetry(s, vpn, privacyMode, true)
+	err := runWithHostKeyRetry(s, "connection", func() ([]string, error) { return BuildArgs(s, vpn, privacyMode) })
+	if !sshFailed(err) {
+		return nil
+	}
+	return err
 }
 
 // Copy transfers files with scp while keeping the TUI's terminal attached.
 func Copy(s config.Server, vpn *config.VPNConf, remotePath, localPath string, upload bool) error {
-	return copyWithRetry(s, vpn, remotePath, localPath, upload, true)
+	return runWithHostKeyRetry(s, "file transfer", func() ([]string, error) {
+		return BuildSCPArgs(s, vpn, remotePath, localPath, upload)
+	})
 }
 
-func connectWithRetry(s config.Server, vpn *config.VPNConf, privacyMode bool, allowRetry bool) error {
-	sshPath, err := exec.LookPath("ssh")
-	if err != nil {
-		return fmt.Errorf("ssh not found in PATH: %w", err)
+// sshFailed reports whether err means ssh itself failed. ssh exits with 255
+// for its own errors and passes any other status through from the remote shell.
+func sshFailed(err error) bool {
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return exit.ExitCode() == 255 || exit.ExitCode() < 0
 	}
-	args, err := BuildArgs(s, vpn, privacyMode)
+	return err != nil
+}
+
+// knownHostsName is the name ssh stores a host key under.
+func knownHostsName(s config.Server) string {
+	if s.Port != 0 && s.Port != 22 {
+		return fmt.Sprintf("[%s]:%d", s.Host, s.Port)
+	}
+	return s.Host
+}
+
+// runWithHostKeyRetry runs the command from build on the terminal. When ssh
+// rejects a changed host key, it drops the stale key and tries once more.
+func runWithHostKeyRetry(s config.Server, what string, build func() ([]string, error)) error {
+	args, err := build()
 	if err != nil {
 		return err
 	}
-
-	if len(args) > 0 {
-		args = args[1:]
-	}
-
-	cmd := exec.Command(sshPath, args...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = io.MultiWriter(os.Stderr, &stderrBuf)
-
-	err = cmd.Run()
-	if err != nil && allowRetry {
-		stderr := stderrBuf.String()
-		if strings.Contains(stderr, "REMOTE HOST IDENTIFICATION HAS CHANGED") {
-			fmt.Fprintf(os.Stderr, "\n[ssht] Notice: Host key for %s changed. Cleaning known_hosts...\n", s.Host)
-			_ = exec.Command("ssh-keygen", "-R", s.Host).Run()
-			fmt.Fprintf(os.Stderr, "[ssht] Retrying connection...\n\n")
-			return connectWithRetry(s, vpn, privacyMode, false)
-		}
-	}
-
-	return err
-}
-
-func copyWithRetry(s config.Server, vpn *config.VPNConf, remotePath, localPath string, upload, allowRetry bool) error {
-	scpPath, err := exec.LookPath("scp")
+	bin, err := exec.LookPath(args[0])
 	if err != nil {
-		return fmt.Errorf("scp not found in PATH: %w", err)
-	}
-	args, err := BuildSCPArgs(s, vpn, remotePath, localPath, upload)
-	if err != nil {
-		return err
+		return fmt.Errorf("%s not found in PATH: %w", args[0], err)
 	}
 
-	if len(args) > 0 {
-		args = args[1:]
-	}
+	for attempt := 0; ; attempt++ {
+		cmd := exec.Command(bin, args[1:]...)
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = os.Stdout
+		var stderr bytes.Buffer
+		cmd.Stderr = io.MultiWriter(os.Stderr, &stderr)
 
-	cmd := exec.Command(scpPath, args...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = io.MultiWriter(os.Stderr, &stderrBuf)
-
-	err = cmd.Run()
-	if err != nil && allowRetry {
-		stderr := stderrBuf.String()
-		if strings.Contains(stderr, "REMOTE HOST IDENTIFICATION HAS CHANGED") {
-			fmt.Fprintf(os.Stderr, "\n[ssht] Notice: Host key for %s changed. Cleaning known_hosts...\n", s.Host)
-			_ = exec.Command("ssh-keygen", "-R", s.Host).Run()
-			fmt.Fprintf(os.Stderr, "[ssht] Retrying file transfer...\n\n")
-			return copyWithRetry(s, vpn, remotePath, localPath, upload, false)
+		err = cmd.Run()
+		if err == nil || attempt > 0 || !strings.Contains(stderr.String(), "REMOTE HOST IDENTIFICATION HAS CHANGED") {
+			return err
 		}
+		name := knownHostsName(s)
+		fmt.Fprintf(os.Stderr, "\n[ssht] Notice: Host key for %s changed. Cleaning known_hosts...\n", name)
+		_ = exec.Command("ssh-keygen", "-R", name).Run()
+		fmt.Fprintf(os.Stderr, "[ssht] Retrying %s...\n\n", what)
 	}
-
-	return err
 }
 
 func buildVPNProxyArgs(s config.Server, vpn *config.VPNConf) ([]string, error) {
@@ -183,10 +169,12 @@ func buildVPNProxyArgs(s config.Server, vpn *config.VPNConf) ([]string, error) {
 		vpnType = "wireguard"
 	}
 
+	// ssh expands % tokens in ProxyCommand, so a literal % must be doubled.
+	literal := func(arg string) string { return proxyCommandQuote(strings.ReplaceAll(arg, "%", "%%")) }
 	proxyCmd := fmt.Sprintf("%s vpn-dial --type %s --conf %s --host %s --port %s",
-		proxyCommandQuote(executable),
-		proxyCommandQuote(vpnType),
-		proxyCommandQuote(confPath),
+		literal(executable),
+		literal(vpnType),
+		literal(confPath),
 		proxyCommandQuote("%h"),
 		proxyCommandQuote("%p"),
 	)
