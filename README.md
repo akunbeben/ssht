@@ -45,8 +45,9 @@ Only the SSH connections started by ssht go through the VPN. The rest of your sy
 
 ### Shell One-liner (macOS/Linux)
 ```bash
-curl -sL https://raw.githubusercontent.com/akunbeben/ssht/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/akunbeben/ssht/main/install.sh | sh
 ```
+The script verifies the download against the release checksums. Set `SSHT_INSTALL_DIR` to choose the install directory.
 
 ### Go Installer
 ```bash
@@ -133,6 +134,7 @@ ssht server import-history --file ~/.zsh_history
 ```bash
 make build   # Build with symbols stripped for small binary size
 make run     # Build and launch immediately
+make test    # Run the tests
 make fmt     # Format source code
 ```
 

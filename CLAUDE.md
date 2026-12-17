@@ -7,6 +7,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 make build            # Build binary (strips symbols, injects version/commit/date via LDFLAGS)
 make run              # Build and run immediately
+make test             # Run all tests (go test ./...)
+make vet              # go vet
 make fmt              # Format source (go fmt)
 make tidy             # Tidy go.mod/go.sum
 make clean            # Remove binary and temp files
@@ -22,9 +24,9 @@ Run tests with `go test ./...`, or a single test with `go test ./internal/tui/ -
 
 ### Layers
 
-- **`main.go`** — Entry point. Triggers auto-sync (git pull before / git push after) when sync is enabled, then delegates to `cmd.Execute()`.
-- **`cmd/`** — Cobra commands. `root.go` launches the TUI by default. `vpn.go` exposes a hidden `vpn-dial` subcommand used as an SSH `ProxyCommand` for isolated per-session VPN tunneling. `server_import.go` parses zsh/bash/fish history to auto-populate server lists.
-- **`internal/config/`** — JSON config stored in `~/.ssht/`. Global state in `config.json`; each profile is a separate file in `profiles/{name}.json` (intentional: reduces Git merge conflicts during sync).
+- **`main.go`** — Entry point. Delegates to `cmd.Execute()` and prints the error.
+- **`cmd/`** — Cobra commands. `root.go` launches the TUI by default. `autosync.go` runs auto-sync (commit + git pull before, commit + git push after) around the TUI, `profile`, and `server` commands when sync is enabled. `vpn.go` exposes a hidden `vpn-dial` subcommand used as an SSH `ProxyCommand` for isolated per-session VPN tunneling. `server_import.go` parses zsh/bash/fish history to auto-populate server lists.
+- **`internal/config/`** — JSON config stored in `~/.ssht/`. Global state in `config.json`; each profile is a separate file in `profiles/{name}.json` (intentional: reduces Git merge conflicts during sync). `Save` writes atomically and only the files that changed since load, so concurrent ssht processes do not overwrite each other's profiles. `Load` fails on an unparsable profile file instead of skipping it.
 - **`internal/tui/`** — Bubbletea model in `tui.go`. `browse.go` renders the server list; `commands()` drives both shortcuts and the action palette. Modals implement the `dialog` interface (`form`, `picker`, `confirmDialog`) and render over the dimmed list. Data changes go through `ops.go`.
 - **`internal/vpn/`** — Multi-protocol VPN dialers: WireGuard (via gVisor userspace netstack), ShadowSocks, Trojan, OpenVPN. The WireGuard dialer runs entirely in userspace — no root required, no system-level tunnel interface. `dialer.go` selects protocol based on `VPNConf.Type`.
 - **`internal/ssh/`** — Builds `ssh` args and `exec`s the system `ssh` binary. Injects a `ProxyCommand` pointing to `ssht vpn-dial` when a VPN is configured. Server-level VPN overrides profile-level VPN. Also handles host key mismatch auto-repair.
