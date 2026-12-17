@@ -10,7 +10,7 @@ BUILT_BY=$(shell whoami)
 # Build flags
 LDFLAGS=-ldflags="-s -w -X github.com/akunbeben/ssht/cmd.Version=$(VERSION) -X github.com/akunbeben/ssht/cmd.Commit=$(COMMIT) -X github.com/akunbeben/ssht/cmd.Date=$(DATE) -X github.com/akunbeben/ssht/cmd.BuiltBy=$(BUILT_BY)"
 
-.PHONY: all build run clean fmt tidy install release-snapshot release-check help
+.PHONY: all build run test vet clean fmt tidy install release-snapshot release-check help
 
 all: build
 
@@ -20,6 +20,12 @@ build:
 
 run: build
 	@./$(BINARY_NAME)
+
+test:
+	@go test ./...
+
+vet:
+	@go vet ./...
 
 clean:
 	@echo "Cleaning up..."
@@ -51,6 +57,8 @@ help:
 	@echo "Available commands:"
 	@echo "  make build   - Build the binary"
 	@echo "  make run     - Build and run the application"
+	@echo "  make test    - Run the tests"
+	@echo "  make vet     - Check the code with go vet"
 	@echo "  make clean   - Remove the binary and temporary files"
 	@echo "  make fmt     - Format source code"
 	@echo "  make tidy    - Tidy up go.mod and go.sum"
