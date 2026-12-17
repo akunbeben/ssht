@@ -14,7 +14,7 @@ var keys = struct {
 	VPNToggle, Keys, Install, Privacy       key.Binding
 	Actions, Help                           key.Binding
 	Quit, Clear, KeepFilter, Sort, SortDir  key.Binding
-	CopyCmd, History                        key.Binding
+	CopyCmd, History, Details               key.Binding
 	RenameProfile, DeleteProfile            key.Binding
 }{
 	Up:         bind("↑/k", "up", "up", "k"),
@@ -46,6 +46,7 @@ var keys = struct {
 	KeepFilter: bind("tab", "keep filter", "tab"),
 	CopyCmd:    bind("y", "copy ssh command", "y"),
 	History:    bind("H", "import history", "H"),
+	Details:    bind("i", "details", "i"),
 
 	// Palette only. They have no key so a slip cannot rename or delete.
 	RenameProfile: bind("", "rename profile"),

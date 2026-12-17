@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -60,22 +59,22 @@ func (m *model) serverForm(heading string, s config.Server) *form {
 		}
 		for _, other := range m.profile().Servers {
 			if other.ID != srv.ID && other.Name == srv.Name {
-				return nil, nil, fmt.Errorf("%q already exists in this profile", srv.Name)
+				return nil, nil, fieldErr("Name", fmt.Sprintf("%q already exists in this profile", srv.Name))
 			}
 		}
 		return nil, m.upsertServer(srv), nil
 	}
 
 	return newForm(heading, submit,
-		textField("Name", "api-prod", s.Name, "Shown in the list and used by search."),
-		textField("Host", "10.0.1.12 or example.com", s.Host, "Hostname or IP. Pasting user@host:port fills User and Port too."),
-		textField("User", "deploy", s.User, ""),
+		required(textField("Name", "api-prod", s.Name, "Shown in the list and used by search.")),
+		required(textField("Host", "10.0.1.12 or example.com", s.Host, "Hostname or IP. Pasting user@host:port fills User and Port too.")),
+		required(textField("User", "deploy", s.User, "")),
 		textField("Port", "22", portText, ""),
 		keyField(s.KeyPath),
 		textField("Tags", "prod, api", strings.Join(s.Tags, ", "), "Comma separated."),
 		textField("Note", "", s.Note, ""),
 		choiceField("VPN", vpnType, "Profile default uses this profile's VPN, if any.", append([]string{vpnInherit}, vpnTypes...)...),
-		withShowIf(textField("VPN config", "~/wg0.conf, ss://…, trojan://…", vpnConf, vpnConfHint), hasVPN),
+		withShowIf(required(textField("VPN config", "~/wg0.conf, ss://…, trojan://…", vpnConf, vpnConfHint)), hasVPN),
 	)
 }
 
@@ -125,11 +124,11 @@ func serverFromForm(f *form, id string) (config.Server, error) {
 	}
 	switch {
 	case s.Name == "":
-		return s, errors.New("Name is required")
+		return s, fieldErr("Name", "Name is required")
 	case s.Host == "":
-		return s, errors.New("Host is required")
+		return s, fieldErr("Host", "Host is required")
 	case s.User == "":
-		return s, errors.New("User is required")
+		return s, fieldErr("User", "User is required")
 	}
 	if pastedPort != 0 {
 		s.Port = pastedPort
@@ -137,12 +136,12 @@ func serverFromForm(f *form, id string) (config.Server, error) {
 	if p := f.value("Port"); p != "" {
 		n, err := strconv.Atoi(p)
 		if err != nil {
-			return s, errors.New("Port must be a number from 1 to 65535")
+			return s, fieldErr("Port", "Port must be a number from 1 to 65535")
 		}
 		s.Port = n
 	}
 	if s.Port < 1 || s.Port > 65535 {
-		return s, errors.New("Port must be a number from 1 to 65535")
+		return s, fieldErr("Port", "Port must be a number from 1 to 65535")
 	}
 	for _, t := range strings.Split(f.value("Tags"), ",") {
 		if t = strings.TrimSpace(t); t != "" {
@@ -152,7 +151,7 @@ func serverFromForm(f *form, id string) (config.Server, error) {
 	if t := f.value("VPN"); t != vpnInherit {
 		conf := f.value("VPN config")
 		if conf == "" {
-			return s, errors.New("VPN config is required")
+			return s, fieldErr("VPN config", "VPN config is required")
 		}
 		s.VPN = &config.VPNConf{Type: t, ConfPath: conf}
 	}
@@ -177,7 +176,7 @@ func (m *model) openVPN() tea.Cmd {
 		}
 		c := f.value("Config")
 		if c == "" {
-			return nil, nil, errors.New("Config is required")
+			return nil, nil, fieldErr("Config", "Config is required")
 		}
 		next := &config.VPNConf{Type: t, ConfPath: c, AutoUp: true}
 		if p.VPN != nil {
@@ -188,7 +187,7 @@ func (m *model) openVPN() tea.Cmd {
 	}
 	m.dialog = newForm("VPN for "+m.profileName, submit,
 		choiceField("Type", vpnType, "Servers in this profile use this VPN unless they set their own. Only SSH traffic goes through it.", append([]string{vpnNone}, vpnTypes...)...),
-		withShowIf(textField("Config", "~/wg0.conf, ss://…, trojan://…", conf, vpnConfHint), func(f *form) bool { return f.value("Type") != vpnNone }),
+		withShowIf(required(textField("Config", "~/wg0.conf, ss://…, trojan://…", conf, vpnConfHint)), func(f *form) bool { return f.value("Type") != vpnNone }),
 	)
 	return nil
 }
@@ -198,10 +197,10 @@ func (m *model) openSCP() tea.Cmd {
 	submit := func(m *model, f *form) (dialog, tea.Cmd, error) {
 		remote, local := f.value("Remote path"), f.value("Local path")
 		if remote == "" {
-			return nil, nil, errors.New("Remote path is required")
+			return nil, nil, fieldErr("Remote path", "Remote path is required")
 		}
 		if local == "" {
-			return nil, nil, errors.New("Local path is required")
+			return nil, nil, fieldErr("Local path", "Local path is required")
 		}
 		dir := SCPDownload
 		if f.value("Direction") == "upload" {
@@ -212,8 +211,8 @@ func (m *model) openSCP() tea.Cmd {
 	}
 	f := newForm("Transfer files · "+mask(s.Name, m.masked), submit,
 		choiceField("Direction", "download", "Download copies from the server. Upload copies to it.", "download", "upload"),
-		textField("Remote path", "/var/log/app.log", "", ""),
-		textField("Local path", "~/Downloads/", ".", "A relative path starts from the folder you opened ssht in."),
+		required(textField("Remote path", "/var/log/app.log", "", "")),
+		required(textField("Local path", "~/Downloads/", ".", "A relative path starts from the folder you opened ssht in.")),
 	)
 	f.action = "transfer"
 	m.dialog = f
@@ -242,7 +241,7 @@ func (m *model) openProfiles() tea.Cmd {
 			meta += " · " + normalizeVPNType(p.VPN.Type)
 		}
 		if n == m.profileName {
-			meta += " · current"
+			meta = "current · " + meta // first, so it survives truncation
 			cursor = i
 		}
 		items = append(items, pickItem{title: n, meta: meta})
@@ -269,10 +268,10 @@ func (m *model) newProfileForm(then func(m *model, name string) tea.Cmd) *form {
 	f := newForm("New profile", func(m *model, f *form) (dialog, tea.Cmd, error) {
 		name := f.value("Name")
 		if err := m.createProfile(name); err != nil {
-			return nil, nil, err
+			return nil, nil, fieldErr("Name", err.Error())
 		}
 		return nil, then(m, name), nil
-	}, textField("Name", "work", "", profileNameHint))
+	}, required(textField("Name", "work", "", profileNameHint)))
 	f.action = "create"
 	return f
 }
@@ -280,8 +279,11 @@ func (m *model) newProfileForm(then func(m *model, name string) tea.Cmd) *form {
 func (m *model) openRenameProfile() tea.Cmd {
 	f := newForm("Rename profile "+m.profileName, func(m *model, f *form) (dialog, tea.Cmd, error) {
 		cmd, err := m.renameProfile(f.value("Name"))
-		return nil, cmd, err
-	}, textField("Name", "work", m.profileName, profileNameHint))
+		if err != nil {
+			return nil, nil, fieldErr("Name", err.Error())
+		}
+		return nil, cmd, nil
+	}, required(textField("Name", "work", m.profileName, profileNameHint)))
 	f.action = "rename"
 	m.dialog = f
 	return nil
@@ -426,7 +428,7 @@ func (m *model) openPalette() tea.Cmd {
 	cmds := m.commands()
 	items := make([]pickItem, len(cmds))
 	for i, c := range cmds {
-		items[i] = pickItem{title: c.name, meta: c.binding.Help().Key, disabled: c.needsServer && len(m.filtered) == 0}
+		items[i] = pickItem{title: c.name, key: c.binding.Help().Key, disabled: c.needsServer && len(m.filtered) == 0}
 	}
 	m.dialog = newPicker("Actions", items, func(m *model, i int) (dialog, tea.Cmd) {
 		m.dialog = nil

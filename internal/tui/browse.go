@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -13,8 +14,6 @@ import (
 	"github.com/akunbeben/ssht/internal/config"
 	"github.com/akunbeben/ssht/internal/vpn"
 )
-
-const detailsWidth = 42
 
 // command is a browse action. The same list drives key handling and the palette.
 type command struct {
@@ -28,24 +27,25 @@ func (m *model) commands() []command {
 	return []command{
 		{keys.Connect, "Connect", true, (*model).connect},
 		{keys.SCP, "Transfer files (SCP)", true, (*model).openSCP},
-		{keys.Search, "Search", false, (*model).focusSearch},
+		{keys.Details, "Server details", true, (*model).openDetails},
 		{keys.Add, "Add server", false, (*model).openAdd},
 		{keys.Edit, "Edit server", true, (*model).openEdit},
 		{keys.Copy, "Duplicate server", true, (*model).openCopy},
 		{keys.Move, "Move server to profile", true, (*model).openMove},
 		{keys.Delete, "Delete server", true, (*model).openDelete},
 		{keys.CopyCmd, "Copy ssh command", true, (*model).copyCommand},
-		{keys.History, "Import servers from history", false, (*model).openImport},
+		{keys.Install, "Install SSH key on server", true, (*model).openInstallKey},
 		{keys.Profiles, "Switch profile", false, (*model).openProfiles},
 		{keys.RenameProfile, "Rename profile", false, (*model).openRenameProfile},
 		{keys.DeleteProfile, "Delete profile", false, (*model).openDeleteProfile},
 		{keys.VPN, "Profile VPN settings", false, (*model).openVPN},
 		{keys.VPNToggle, "Toggle system VPN", false, (*model).toggleSystemVPN},
-		{keys.Keys, "SSH public keys", false, (*model).openKeys},
-		{keys.Install, "Install SSH key on server", true, (*model).openInstallKey},
+		{keys.History, "Import servers from history", false, (*model).openImport},
+		{keys.Search, "Search", false, (*model).focusSearch},
 		{keys.Sort, "Change sort", false, (*model).cycleSort},
 		{keys.SortDir, "Reverse sort", false, (*model).reverseSort},
 		{keys.Privacy, "Mask sensitive details", false, (*model).togglePrivacy},
+		{keys.Keys, "SSH public keys", false, (*model).openKeys},
 		{keys.Help, "Keyboard shortcuts", false, (*model).openHelp},
 	}
 }
@@ -160,246 +160,440 @@ func (m *model) toggleSystemVPN() tea.Cmd {
 	return tea.Quit
 }
 
-// Layout: header, gap, filter, column header, rows, [summary], gap, footer.
-func (m *model) wide() bool { return m.width >= 100 }
+// Layout, top to bottom: profiles, search, server list, a few lines about
+// the selected server, status, key hints. A dialog takes the place of the
+// lines about the server and grows upward from the bottom.
+const margin = 2
+
+func (m *model) viewWidth() int { return max(m.width, 20) }
+
+// roomy reports whether there is height to spare for blank lines between
+// the parts of the screen.
+func (m *model) roomy() bool { return m.height >= 16 }
+
+func (m *model) bodyHeight() int {
+	chrome := 4 // profiles, search, status, hints
+	if m.roomy() {
+		chrome += 2
+	}
+	return max(m.height-chrome, 2)
+}
+
+// aboutLines is the height of the lines about the selected server,
+// including the blank line above them. It must not depend on which server is
+// selected, or the list would grow and shrink as the cursor moves.
+func (m *model) aboutLines() int {
+	switch {
+	case len(m.filtered) == 0:
+		return 0
+	case !m.roomy():
+		return 1
+	}
+	return 3
+}
 
 func (m *model) listRows() int {
-	rows := m.height - 6
-	if !m.wide() {
-		rows--
-	}
-	return max(rows, 1)
+	return max(m.bodyHeight()-m.aboutLines(), 1)
 }
 
 func (m *model) browseView() string {
-	w := max(m.width-2, 10)
-	bodyH := max(m.height-5, 2)
-	view := strings.Join([]string{
-		m.headerView(w),
-		"",
-		m.filterView(w),
-		m.bodyView(w, bodyH),
-		"",
-		m.footerView(w),
-	}, "\n")
-	return lipgloss.NewStyle().Padding(0, 1).Render(view)
+	w := m.viewWidth()
+	lines := []string{m.profilesView(w)}
+	if m.roomy() {
+		lines = append(lines, "")
+	}
+	lines = append(lines, m.searchView(w))
+	if m.roomy() {
+		lines = append(lines, "")
+	}
+	lines = append(lines, m.bodyView(w, m.bodyHeight()), m.statusView(w), m.hintsView(w))
+	return strings.Join(lines, "\n")
 }
 
-func (m *model) headerView(w int) string {
-	total := len(m.profile().Servers)
-	count := plural(total, "server")
-	if m.filter.Value() != "" {
-		count = fmt.Sprintf("%d of %d", len(m.filtered), total)
-	}
-	left := accentStyle.Render("ssht") + "  " + boldStyle.Render(m.profileName) + mutedStyle.Render("  "+count)
-
-	var badges []string
+// profilesView lists the profiles with the current one marked, and the state
+// of that profile at the far end.
+func (m *model) profilesView(w int) string {
+	var state []string
 	if v := m.profile().VPN; v != nil {
-		badges = append(badges, goodStyle.Render("● vpn "+normalizeVPNType(v.Type)))
+		state = append(state, mutedStyle.Render("vpn "+normalizeVPNType(v.Type)))
 	}
 	if m.masked {
-		badges = append(badges, warnStyle.Render("● masked"))
+		state = append(state, mutedStyle.Render("masked"))
 	}
 	if n := len(m.pendingImports()); n > 0 {
-		badges = append(badges, accentStyle.Render(fmt.Sprintf("● %d new in history · H", n)))
+		state = append(state, accentStyle.Render(fmt.Sprintf("%d new in history, press H", n)))
 	}
 	if m.cfg.SyncEnabled {
 		switch {
 		case m.syncing:
-			badges = append(badges, mutedStyle.Render("● syncing"))
+			state = append(state, mutedStyle.Render("syncing"))
 		case m.session.Sync != nil && m.session.Sync.Err != "":
-			badges = append(badges, badStyle.Render("● sync failed"))
+			state = append(state, badStyle.Render("sync failed"))
 		default:
-			badges = append(badges, mutedStyle.Render("● sync"))
+			state = append(state, mutedStyle.Render("synced"))
 		}
 	}
-	right := strings.Join(badges, "  ")
+	right := strings.Join(state, faintStyle.Render(" · "))
 
-	gap := w - lipgloss.Width(left) - lipgloss.Width(right)
+	left := strings.Repeat(" ", margin) + m.tabs(w-2*margin-lipgloss.Width(right)-3)
+	gap := w - margin - lipgloss.Width(left) - lipgloss.Width(right)
 	if gap < 2 {
-		return ansi.Truncate(left, w, "…")
+		return ansi.Truncate(left, w, "")
 	}
 	return left + strings.Repeat(" ", gap) + right
 }
 
-func (m *model) filterView(w int) string {
-	prompt := faintStyle.Render("/ ")
+// tabs renders the profile names within room cells. The current profile is
+// always shown. Profiles that do not fit are counted at the end.
+func (m *model) tabs(room int) string {
+	names := m.profileNames()
+	shown := names
+	for len(shown) > 1 && tabsWidth(shown, len(names)-len(shown)) > room {
+		// Drop the last tab that is not the current profile.
+		i := len(shown) - 1
+		if shown[i] == m.profileName {
+			i--
+		}
+		shown = slices.Delete(slices.Clone(shown), i, i+1)
+	}
+	parts := make([]string, 0, len(shown)+1)
+	for _, n := range shown {
+		if n == m.profileName {
+			parts = append(parts, accentStyle.Render(n))
+		} else {
+			parts = append(parts, faintStyle.Render(n))
+		}
+	}
+	if hidden := len(names) - len(shown); hidden > 0 {
+		parts = append(parts, faintStyle.Render(fmt.Sprintf("+%d", hidden)))
+	}
+	return strings.Join(parts, "   ")
+}
+
+func tabsWidth(names []string, hidden int) int {
+	w := 3 * (len(names) - 1)
+	for _, n := range names {
+		w += ansi.StringWidth(n)
+	}
+	if hidden > 0 {
+		w += len(fmt.Sprint(hidden)) + 4
+	}
+	return w
+}
+
+func (m *model) searchView(w int) string {
+	total := len(m.profile().Servers)
+	count := plural(total, "server")
+	if m.filter.Value() != "" && total > 0 {
+		count = fmt.Sprintf("%d of %d", len(m.filtered), total)
+	}
+	// A list longer than the screen shows where the cursor is in it.
+	if m.filter.Value() == "" && len(m.filtered) > m.listRows() {
+		count = fmt.Sprintf("%d of %s", m.cursor+1, count)
+	}
+	// The list order is otherwise invisible once its status message is gone.
+	if m.filter.Value() == "" && (m.cfg.SortBy != sortAdded || m.cfg.SortDesc) {
+		count = "by " + sortLabel(m.cfg.SortBy, m.cfg.SortDesc) + " · " + count
+	}
+
+	pad := strings.Repeat(" ", margin)
+	var left string
 	switch {
 	case m.filter.Focused():
-		m.filter.Width = max(w-4, 1)
-		return accentStyle.Render("/ ") + m.filter.View()
+		left = pad + accentStyle.Render("/ ") + inputView(m.filter, max(w-2*margin-2-len(count)-2, 4), true)
 	case m.filter.Value() != "":
-		return fit(prompt+textStyle.Render(m.filter.Value())+faintStyle.Render("  esc to clear"), w)
+		left = pad + mutedStyle.Render("/ ") + textStyle.Render(m.filter.Value()) + faintStyle.Render("   esc clears")
+	case len(m.filtered) == 0 && m.dialog == nil:
+		left = pad + caretMark + faintStyle.Render("/ search") // nothing to point at in the list
+	default:
+		left = pad + faintStyle.Render("/ search")
 	}
-	return prompt + faintStyle.Render("search")
+	gap := w - margin - lipgloss.Width(left) - len(count)
+	if gap < 2 {
+		return ansi.Truncate(left, w, "")
+	}
+	return left + strings.Repeat(" ", gap) + faintStyle.Render(count)
 }
 
 func (m *model) bodyView(w, h int) string {
+	if m.dialog != nil {
+		return m.dialogBody(w, h)
+	}
 	if len(m.filtered) == 0 {
-		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, m.emptyView())
+		return block(lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, m.emptyView()), w, h)
 	}
-	if !m.wide() {
-		s, _ := m.selected()
-		return m.tableView(w, h-1) + "\n" + faintStyle.Render(fit(sshCommand(s, m.masked), w))
-	}
-	listW := w - detailsWidth - 2
-	return lipgloss.JoinHorizontal(lipgloss.Top,
-		lipgloss.NewStyle().Width(listW+2).Render(m.tableView(listW, h)),
-		m.detailsView(detailsWidth, h),
-	)
+	// The lines about the server follow the list directly, so they read as
+	// part of the selection and not as a footer.
+	n := m.aboutLines()
+	rows := min(len(m.filtered), h-n)
+	return block(m.tableView(w, rows, false)+"\n"+m.aboutView(w, n), w, h)
 }
 
 func (m *model) emptyView() string {
-	if q := m.filter.Value(); q != "" {
+	if q := m.filter.Value(); q != "" && len(m.profile().Servers) > 0 {
 		return lipgloss.JoinVertical(lipgloss.Center,
-			boldStyle.Render(fmt.Sprintf("No match for %q", q)),
-			mutedStyle.Render("esc to clear"),
+			textStyle.Render(fmt.Sprintf("Nothing matches %q", q)),
+			faintStyle.Render("esc clears the search"),
 		)
 	}
 	return lipgloss.JoinVertical(lipgloss.Center,
-		boldStyle.Render("No servers in "+m.profileName),
+		textStyle.Render("No servers in "+m.profileName+" yet"),
 		"",
-		mutedStyle.Render("a add a server   p switch profile"),
+		hint(keys.Add)+"     "+hint(keys.Profiles),
 	)
 }
 
-type columns struct{ name, addr, vpn, tags int }
-
-func (m *model) columns(w int) columns {
-	c := columns{name: 4, addr: 7}
-	for _, s := range m.filtered {
-		c.name = max(c.name, ansi.StringWidth(mask(s.Name, m.masked)))
-		c.addr = max(c.addr, ansi.StringWidth(address(s, m.masked)))
+// block returns s as exactly h lines, each exactly w cells wide.
+func block(s string, w, h int) string {
+	lines := strings.Split(s, "\n")
+	out := make([]string, max(h, 0))
+	for i := range out {
+		line := ""
+		if i < len(lines) {
+			line = lines[i]
+		}
+		out[i] = fit(line, w)
 	}
-	c.name = min(c.name, 28) + 2
-	c.addr = min(c.addr, 36) + 2
-	w -= 2 // cursor marker
-	rest := w - c.name - c.addr
+	return strings.Join(out, "\n")
+}
 
-	// The header already names the profile VPN. The column only earns its
-	// place when a server overrides it.
-	override := slices.ContainsFunc(m.filtered, func(s config.Server) bool { return s.VPN != nil })
-	switch {
-	case !override && rest >= 0:
-		c.tags = rest
-		return c
-	case override && rest >= 12+8:
-		c.vpn = 12
-		c.tags = rest - c.vpn
-		return c
-	case override && rest >= 12:
-		c.vpn = rest
-		return c
+type columns struct{ name, addr, tags int }
+
+func (c columns) total() int { return c.name + c.addr + c.tags }
+
+// layoutColumns fits the wanted column widths into avail cells. It trims the
+// columns a reader can best do without first, so one long address or name
+// does not squeeze the others out.
+func layoutColumns(avail int, want columns) columns {
+	c := want
+	shrink := func(col *int, floor int) {
+		if over := c.total() - avail; over > 0 && *col > floor {
+			*col -= min(over, *col-floor)
+		}
 	}
-	c.name = min(c.name, max(w/2, 8))
-	c.addr = max(w-c.name, 0)
+	shrink(&c.addr, 26)
+	shrink(&c.tags, 12)
+	shrink(&c.name, 18)
+	shrink(&c.addr, 18)
+	shrink(&c.tags, 0)
+	shrink(&c.name, 12)
+	if c.total() > avail {
+		c.name = min(c.name, max(avail/2, 8))
+		c.addr = max(avail-c.name, 0)
+	}
+	// Spare room goes to the tags, which are the only open-ended column.
+	if spare := avail - c.total(); spare > 0 && c.tags > 0 {
+		c.tags += spare
+	}
 	return c
 }
 
-func (m *model) tableView(w, h int) string {
-	c := m.columns(w)
-	nameHead, addrHead := "NAME", "ADDRESS"
-	if m.filter.Value() == "" {
-		arrow := " ↑"
-		if m.cfg.SortDesc {
-			arrow = " ↓"
-		}
-		switch m.cfg.SortBy {
-		case sortName:
-			nameHead += arrow
-		case sortAddress:
-			addrHead += arrow
-		}
+func (m *model) columns(w int) columns {
+	want := columns{name: 4, addr: 7}
+	for _, s := range m.filtered {
+		want.name = max(want.name, ansi.StringWidth(mask(s.Name, m.masked)))
+		want.addr = max(want.addr, ansi.StringWidth(address(s, m.masked)))
+		want.tags = max(want.tags, ansi.StringWidth(strings.Join(s.Tags, "  ")))
 	}
-	head := "  " + fit(nameHead, c.name) + fit(addrHead, c.addr) + fit("VPN", c.vpn) + fit("TAGS", c.tags)
-	lines := []string{columnStyle.Render(fit(head, w))}
-
-	vpnConf := m.profile().VPN
-	end := min(m.offset+h-1, len(m.filtered))
-	for i := m.offset; i < end; i++ {
-		s := m.filtered[i]
-		vpnName, source := effectiveVPN(s, vpnConf)
-		switch source {
-		case "":
-			vpnName = "–"
-		case "profile":
-			vpnName = "profile"
-		}
-		cells := []string{
-			fit(mask(s.Name, m.masked), c.name),
-			fit(address(s, m.masked), c.addr),
-			fit(vpnName, c.vpn),
-			fit(strings.Join(s.Tags, ", "), c.tags),
-		}
-		if i == m.cursor {
-			lines = append(lines, accentStyle.Background(colorSelBg).Render("▌ ")+selectedStyle.Render(fit(strings.Join(cells, ""), w-2)))
-			continue
-		}
-		vpnStyle := faintStyle
-		if source == "server" {
-			vpnStyle = mutedStyle
-		}
-		lines = append(lines, "  "+textStyle.Render(cells[0])+mutedStyle.Render(cells[1])+vpnStyle.Render(cells[2])+faintStyle.Render(cells[3]))
-	}
-	return lipgloss.NewStyle().Height(h).Render(strings.Join(lines, "\n"))
+	want.name = min(want.name, 28) + 4
+	want.addr = min(want.addr, 40) + 4
+	return layoutColumns(w-2*margin, want)
 }
 
-func (m *model) detailsView(w, h int) string {
+// cell fits text into a column and keeps a gap before the next one, also
+// when the text is cut short.
+func cell(text string, width int) string {
+	if width <= 2 {
+		return fit(text, width)
+	}
+	return fit(text, width-2) + "  "
+}
+
+// tableView draws h rows of servers. It scrolls on its own so the cursor
+// stays visible when a dialog takes part of the height. dim renders every
+// row but the selected one faint, which hands the focus to a dialog.
+func (m *model) tableView(w, h int, dim bool) string {
+	if h < 1 {
+		return ""
+	}
+	c := m.columns(w)
+	start := m.offset
+	if m.cursor >= start+h {
+		start = m.cursor - h + 1
+	}
+	start = max(min(start, m.cursor), 0)
+	var lines []string
+	for i := start; i < min(start+h, len(m.filtered)); i++ {
+		lines = append(lines, m.rowView(m.filtered[i], c, w, i == m.cursor, dim))
+	}
+	return block(strings.Join(lines, "\n"), w, h)
+}
+
+func (m *model) rowView(s config.Server, c columns, w int, selected, dim bool) string {
+	name, addr := cell(mask(s.Name, m.masked), c.name), cell(address(s, m.masked), c.addr)
+	switch {
+	case selected:
+		// The terminal's own cursor points at the selected row. ssht draws
+		// no pointer of its own.
+		sel := selectedStyle
+		pointer := ""
+		if m.dialog == nil && !m.filter.Focused() {
+			pointer = caretMark
+		}
+		row := pointer + sel.Render("  ") + sel.Bold(true).Render(name) + sel.Foreground(colorMuted).Render(addr) + m.tagsCell(s.Tags, c.tags, sel)
+		return row + sel.Render(strings.Repeat(" ", max(w-lipgloss.Width(row), 0)))
+	case dim:
+		return strings.Repeat(" ", margin) + faintStyle.Render(name+addr+fit(strings.Join(s.Tags, "  "), c.tags))
+	}
+	return strings.Repeat(" ", margin) + textStyle.Render(name) + mutedStyle.Render(addr) + m.tagsCell(s.Tags, c.tags, lipgloss.NewStyle())
+}
+
+// tagsCell renders tags, each in its own color, within width cells. base
+// carries the row background.
+func (m *model) tagsCell(tags []string, width int, base lipgloss.Style) string {
+	if width <= 0 {
+		return ""
+	}
+	palette := tagPalette(m.profile().Servers)
+	var b strings.Builder
+	used := 0
+	for i, tag := range tags {
+		need := ansi.StringWidth(tag)
+		if i > 0 {
+			need += 2
+		}
+		if used+need > width {
+			if used < width {
+				b.WriteString(base.Foreground(colorFaint).Render("…"))
+				used++
+			}
+			break
+		}
+		if i > 0 {
+			b.WriteString(base.Render("  "))
+		}
+		b.WriteString(base.Foreground(palette[tag]).Render(tag))
+		used += need
+	}
+	return b.String() + base.Render(strings.Repeat(" ", max(width-used, 0)))
+}
+
+// aboutView is n lines about the selected server under the list: a blank
+// line, a line of facts followed by its note, and the command ssht runs.
+// Press i for everything.
+func (m *model) aboutView(w, n int) string {
 	s, _ := m.selected()
-	inner := w - detailsStyle.GetHorizontalFrameSize()
+	pad := strings.Repeat(" ", margin)
+	room := w - 2*margin
+	command := pad + faintStyle.Render(ansi.Truncate(sshCommand(s, m.masked), room, "…"))
+	if n < 2 {
+		return fit(command, w)
+	}
+
+	var facts []string
+	switch name, source := effectiveVPN(s, m.profile().VPN); source {
+	case "server":
+		facts = append(facts, "through its own "+name)
+	case "profile":
+		facts = append(facts, "through "+name)
+	}
+	if s.KeyPath != "" && !m.masked {
+		facts = append(facts, "key "+filepath.Base(s.KeyPath))
+	}
+	if t := m.session.LastUsed[s.ID]; t > 0 {
+		facts = append(facts, "used "+ago(m.now(), t))
+	} else {
+		facts = append(facts, "never used")
+	}
+
+	summary := mutedStyle.Render(strings.Join(facts, " · "))
+	if s.Note != "" && !m.masked {
+		summary += faintStyle.Render(" · ") + textStyle.Render(s.Note)
+	}
+	return block("\n"+pad+ansi.Truncate(summary, room, "…")+"\n"+command, w, n)
+}
+
+// detailLines is everything ssht knows about a server, wrapped to width.
+func (m *model) detailLines(s config.Server, width int) []string {
 	row := func(label, value string) string {
-		return lipgloss.JoinHorizontal(lipgloss.Top, labelStyle.Render(fit(label, 6)), lipgloss.NewStyle().Width(inner-6).Render(value))
+		return lipgloss.JoinHorizontal(lipgloss.Top, labelStyle.Render(fit(label, 10)), lipgloss.NewStyle().Width(max(width-10, 1)).Render(value))
 	}
 
 	vpnText := "none"
 	if name, source := effectiveVPN(s, m.profile().VPN); name != "" {
-		vpnText = name + mutedStyle.Render(" · "+source)
+		vpnText = name + faintStyle.Render(" from the "+source)
 	}
 	keyText := "default identity"
 	if s.KeyPath != "" {
 		keyText = mask(s.KeyPath, m.masked)
 	}
 
-	lines := []string{
-		accentStyle.Render(ansi.Truncate(mask(s.Name, m.masked), inner, "…")),
-		mutedStyle.Render(ansi.Truncate(address(s, m.masked), inner, "…")),
-		"",
-		row("VPN", vpnText),
-		row("Key", keyText),
+	blocks := []string{
+		row("Name", textStyle.Render(mask(s.Name, m.masked))),
+		row("Address", textStyle.Render(address(s, m.masked))),
+		row("VPN", textStyle.Render(vpnText)),
+		row("Key", textStyle.Render(keyText)),
 	}
 	if len(s.Tags) > 0 {
-		lines = append(lines, row("Tags", strings.Join(s.Tags, ", ")))
+		blocks = append(blocks, row("Tags", m.tagsCell(s.Tags, max(width-10, 1), lipgloss.NewStyle())))
 	}
 	if s.Note != "" && !m.masked {
-		lines = append(lines, row("Note", s.Note))
+		blocks = append(blocks, row("Note", textStyle.Render(s.Note)))
 	}
 	if t := m.session.LastUsed[s.ID]; t > 0 {
-		lines = append(lines, row("Used", ago(m.now(), t)))
+		blocks = append(blocks, row("Last used", textStyle.Render(ago(m.now(), t))))
 	}
-	lines = append(lines, "", faintStyle.Width(inner).Render(sshCommand(s, m.masked)))
-
-	body := lipgloss.NewStyle().MaxHeight(h).Render(strings.Join(lines, "\n"))
-	return detailsStyle.Width(w - detailsStyle.GetHorizontalBorderSize()).Height(h).Render(body)
+	blocks = append(blocks, row("Command", mutedStyle.Render(sshCommand(s, m.masked))))
+	return strings.Split(strings.Join(blocks, "\n"), "\n")
 }
 
-func (m *model) footerView(w int) string {
-	if m.status != "" {
-		style := map[statusKind]lipgloss.Style{statusInfo: mutedStyle, statusOK: goodStyle, statusErr: badStyle}[m.statusKind]
-		icon := map[statusKind]string{statusInfo: "• ", statusOK: "✓ ", statusErr: "✗ "}[m.statusKind]
-		return style.Render(ansi.Truncate(icon+m.status, w, "…"))
+// statusView is the line for messages. Key hints stay visible under it.
+func (m *model) statusView(w int) string {
+	if m.status == "" {
+		return ""
 	}
-	if m.filter.Focused() {
-		return m.shortHelp(w, keys.Connect, keyListUp, keyListDn, keys.KeepFilter, keys.Clear)
-	}
-	if len(m.filtered) == 0 {
-		return m.shortHelp(w, keys.Add, keys.Search, keys.Profiles, keys.Actions, keys.Help, keys.Quit)
-	}
-	return m.shortHelp(w, keys.Connect, keys.Search, keys.Add, keys.Edit, keys.SCP, keys.Actions, keys.Help, keys.Quit)
+	style := map[statusKind]lipgloss.Style{statusInfo: mutedStyle, statusOK: goodStyle, statusErr: badStyle}[m.statusKind]
+	return strings.Repeat(" ", margin) + style.Render(ansi.Truncate(m.status, w-2*margin, "…"))
 }
 
-// shortHelp renders one line of key hints that never exceeds w.
-// bubbles/help can overflow when the ellipsis itself does not fit.
-func (m *model) shortHelp(w int, bindings ...key.Binding) string {
-	m.help.Width = w
-	return ansi.Truncate(m.help.ShortHelpView(bindings), w, "")
+// hint draws one key hint: the key, then what it does.
+func hint(b key.Binding) string {
+	return textStyle.Render(b.Help().Key) + faintStyle.Render(" "+b.Help().Desc)
+}
+
+func (m *model) hintsView(w int) string {
+	// A long error borrows this line, so it can be read in full.
+	if room := w - 2*margin; m.statusKind == statusErr && ansi.StringWidth(m.status) > room {
+		rest := strings.TrimSpace(ansi.Cut(m.status, room-1, 3*room))
+		return strings.Repeat(" ", margin) + badStyle.Render(ansi.Truncate(rest, room, "…"))
+	}
+	switch {
+	case m.dialog != nil:
+		return m.fitHints(w, 1, m.dialog.bindings()...)
+	case m.filter.Focused() && len(m.filtered) == 0:
+		return m.fitHints(w, 1, keys.Clear)
+	case m.filter.Focused():
+		return m.fitHints(w, 1, keys.Connect, keyListUp, keyListDn, keys.KeepFilter, keys.Clear)
+	case len(m.filtered) == 0:
+		return m.fitHints(w, 2, keys.Add, keys.Profiles, keys.Actions, keys.Help, keys.Quit)
+	}
+	return m.fitHints(w, 2, keys.Connect, keys.Search, keys.Add, keys.Edit, keys.Actions, keys.Help, keys.Quit)
+}
+
+// fitHints renders one line of key hints within w. When they do not fit it
+// drops hints from the middle. The first hint and the last keepTail hints,
+// such as help and quit, always stay.
+func (m *model) fitHints(w, keepTail int, bindings ...key.Binding) string {
+	for {
+		parts := make([]string, len(bindings))
+		for i, b := range bindings {
+			parts[i] = hint(b)
+		}
+		line := strings.Repeat(" ", margin) + strings.Join(parts, "    ")
+		drop := len(bindings) - keepTail - 1
+		if lipgloss.Width(line) <= w-margin || drop < 1 {
+			return ansi.Truncate(line, w, "")
+		}
+		bindings = slices.Delete(slices.Clone(bindings), drop, drop+1)
+	}
 }

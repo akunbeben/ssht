@@ -47,7 +47,7 @@ func (m *model) openInstallKey() tea.Cmd {
 	for _, p := range keys {
 		meta := shortPath(filepath.Dir(p))
 		if priv := strings.TrimSuffix(p, ".pub"); s.KeyPath != "" && sameFile(s.KeyPath, priv) {
-			meta += " · current"
+			meta = "current · " + meta
 		}
 		items = append(items, pickItem{title: filepath.Base(p), meta: meta})
 	}

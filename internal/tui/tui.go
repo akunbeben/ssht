@@ -1,12 +1,16 @@
 package tui
 
 import (
+	"bytes"
+	"fmt"
+	"os"
+	"strings"
+	"sync/atomic"
 	"time"
 
-	"github.com/charmbracelet/bubbles/cursor"
-	"github.com/charmbracelet/bubbles/help"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/akunbeben/ssht/internal/config"
 )
@@ -76,12 +80,12 @@ type model struct {
 	offset      int
 	filter      textinput.Model
 	dialog      dialog
-	help        help.Model
 	masked      bool
 	action      Action
 	session     *Session
 	syncing     bool
 	now         func() time.Time
+	caret       *atomic.Int64 // where the text cursor is, for caretWriter
 
 	status     string
 	statusKind statusKind
@@ -98,7 +102,12 @@ func Run(cfg *config.Config, profileName string, session *Session) (Action, erro
 	m.applyFilter()
 	m.selectID(session.SelectID)
 	session.Filter = ""
-	if _, err := tea.NewProgram(m, tea.WithAltScreen()).Run(); err != nil {
+	// Ask the terminal to turn the wheel into arrow keys on this screen. The
+	// app does not capture the mouse, so the pointer and text selection stay
+	// the terminal's own.
+	fmt.Fprint(os.Stdout, "\x1b[?1007h")
+	out := &caretWriter{File: os.Stdout, caret: m.caret}
+	if _, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithOutput(out)).Run(); err != nil {
 		return Action{}, err
 	}
 	m.action.ProfileName = m.profileName
@@ -110,11 +119,11 @@ func newModel(cfg *config.Config, profileName string) *model {
 		cfg:         cfg,
 		profileName: profileName,
 		filter:      newInput("name, address, tag, note", ""),
-		help:        newHelp(),
 		masked:      cfg.PrivacyMode,
 		action:      Action{Type: ActionNone},
 		session:     &Session{},
 		now:         time.Now,
+		caret:       new(atomic.Int64),
 	}
 	m.applyFilter()
 	return m
@@ -125,23 +134,67 @@ func newInput(placeholder, value string) textinput.Model {
 	ti.Prompt = ""
 	ti.Placeholder = placeholder
 	ti.CharLimit = 4096
-	ti.TextStyle = textStyle
-	ti.PlaceholderStyle = faintStyle
-	ti.Cursor.Style = accentStyle
-	ti.Cursor.SetMode(cursor.CursorStatic)
 	ti.SetValue(value)
 	return ti
 }
 
-func newHelp() help.Model {
-	h := help.New()
-	h.ShortSeparator = faintStyle.Render(" · ")
-	h.Styles.ShortKey = textStyle
-	h.Styles.ShortDesc = mutedStyle
-	h.Styles.FullKey = textStyle
-	h.Styles.FullDesc = mutedStyle
-	h.Styles.Ellipsis = faintStyle
-	return h
+// caretMark marks where the text cursor belongs in a rendered view. It is an
+// escape sequence that draws nothing, so it takes no room, and it makes a
+// frame differ when only the cursor moved.
+const caretMark = "\x1b[0;0m"
+
+// inputView renders a text input within w cells. A focused input carries
+// caretMark, and the terminal's cursor is placed there.
+func inputView(ti textinput.Model, w int, focused bool) string {
+	value := []rune(ti.Value())
+	if len(value) == 0 {
+		placeholder := faintStyle.Render(ansi.Truncate(ti.Placeholder, w, "…"))
+		if focused {
+			return caretMark + placeholder
+		}
+		return placeholder
+	}
+	if !focused {
+		return textStyle.Render(ansi.Truncate(string(value), w, "…"))
+	}
+	// Scroll so the cursor, which may sit one past the end, stays in view.
+	pos := min(ti.Position(), len(value))
+	start := max(pos-(w-1), 0)
+	end := min(start+w, len(value))
+	return textStyle.Render(string(value[start:pos])) + caretMark + textStyle.Render(string(value[pos:end]))
+}
+
+// locateCaret finds caretMark in a view. It returns 0 when there is none,
+// and otherwise packs the row and column for caretWriter.
+func locateCaret(view string) int64 {
+	for row, line := range strings.Split(view, "\n") {
+		if i := strings.Index(line, caretMark); i >= 0 {
+			return 1<<40 | int64(row)<<20 | int64(ansi.StringWidth(line[:i]))
+		}
+	}
+	return 0
+}
+
+// caretWriter is the program's output. After each frame it puts the
+// terminal's own cursor where the view marked it: in the focused input, or
+// else on the selected row. ssht never hides the cursor or draws one itself,
+// so it keeps the shape and blink the user set up in their terminal.
+type caretWriter struct {
+	*os.File
+	caret *atomic.Int64
+}
+
+func (c *caretWriter) Write(p []byte) (int, error) {
+	n, err := c.File.Write(p)
+	// Frames start by homing the cursor. Other writes, such as leaving the
+	// alternate screen, must be left alone.
+	if err == nil && bytes.HasPrefix(p, []byte(ansi.CursorHomePosition)) {
+		if v := c.caret.Load(); v != 0 {
+			fmt.Fprintf(c.File, "\x1b[%d;%dH", (v>>20)&0xFFFFF+1, v&0xFFFFF+1)
+		}
+		fmt.Fprint(c.File, "\x1b[?25h")
+	}
+	return n, err
 }
 
 // Init shows what the caller left in the session and starts the background
@@ -206,11 +259,9 @@ func (m *model) View() string {
 	if m.width == 0 {
 		return ""
 	}
-	base := m.browseView()
-	if m.dialog == nil {
-		return base
-	}
-	return overlay(dim(base), m.dialogView(), m.width)
+	view := m.browseView()
+	m.caret.Store(locateCaret(view))
+	return view
 }
 
 func (m *model) setStatus(kind statusKind, text string) tea.Cmd {

@@ -2,12 +2,14 @@ package tui
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/akunbeben/ssht/internal/config"
@@ -432,27 +434,328 @@ func TestBackgroundSyncReloadsOrKeepsConfig(t *testing.T) {
 	}
 }
 
-func TestVPNColumnOnlyForOverrides(t *testing.T) {
-	m := testModel(t)
-	m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
-	if strings.Contains(ansi.Strip(m.View()), "ADDRESS") && strings.Contains(strings.Split(ansi.Strip(m.View()), "\n")[3], "VPN") {
-		t.Fatal("VPN column shown although every server uses the profile VPN")
-	}
-	p := m.profile()
-	p.Servers[1].VPN = &config.VPNConf{Type: "trojan", ConfPath: "trojan://pw@h:443"}
-	m.cfg.Profiles["work"] = p
-	m.applyFilter()
-	head := strings.Split(ansi.Strip(m.View()), "\n")[3]
-	if !strings.Contains(head, "VPN") {
-		t.Fatalf("VPN column missing with an override: %q", head)
-	}
-}
-
 func TestAgo(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
 	for secs, want := range map[int64]string{10: "just now", 300: "5m ago", 7200: "2h ago", 3 * 86400: "3d ago"} {
 		if got := ago(now, now.Unix()-secs); got != want {
 			t.Errorf("%ds = %q, want %q", secs, got, want)
+		}
+	}
+}
+
+func view(m *model) []string { return strings.Split(ansi.Strip(m.View()), "\n") }
+
+func sized(t *testing.T, w, h int) *model {
+	t.Helper()
+	m := testModel(t)
+	m.Update(tea.WindowSizeMsg{Width: w, Height: h})
+	return m
+}
+
+func TestHelpScrollsOnShortTerminals(t *testing.T) {
+	m := sized(t, 40, 12)
+	press(m, "?")
+	before := strings.Join(view(m), "\n")
+	if !strings.Contains(before, "Move around") || !strings.Contains(before, "scroll") {
+		t.Fatalf("help:\n%s", before)
+	}
+	for range 40 {
+		press(m, "j")
+	}
+	if after := strings.Join(view(m), "\n"); !strings.Contains(after, "quit") {
+		t.Fatalf("the last shortcut must be reachable:\n%s", after)
+	}
+}
+
+func lineWith(lines []string, text string) string {
+	for _, l := range lines {
+		if strings.Contains(l, text) {
+			return l
+		}
+	}
+	return ""
+}
+
+func TestLongNameKeepsAGapBeforeTheAddress(t *testing.T) {
+	m := sized(t, 120, 20)
+	p := m.profile()
+	p.Servers[0].Name = "a-very-long-server-name-that-cannot-fit-the-column"
+	m.cfg.Profiles["work"] = p
+	m.applyFilter()
+	if row := lineWith(view(m), "a-very-long"); !strings.Contains(row, "…  deploy@10.0.1.12") {
+		t.Fatalf("row = %q", row)
+	}
+}
+
+func TestHintsKeepHelpAndQuitWhenNarrow(t *testing.T) {
+	for _, w := range []int{120, 80, 50, 40} {
+		m := sized(t, w, 24)
+		hints := view(m)[23]
+		if !strings.Contains(hints, "connect") || !strings.Contains(hints, "help") || !strings.Contains(hints, "quit") {
+			t.Errorf("width %d: %q", w, hints)
+		}
+	}
+	m := sized(t, 80, 24)
+	press(m, "/", "z", "z", "z")
+	if hints := view(m)[23]; strings.Contains(hints, "connect") {
+		t.Errorf("no result to connect to, but hints say: %q", hints)
+	}
+}
+
+func TestLayoutColumnsSharesTheWidth(t *testing.T) {
+	want := columns{name: 30, addr: 42, tags: 20}
+	if got := layoutColumns(120, want); got != (columns{name: 30, addr: 42, tags: 48}) {
+		t.Errorf("roomy: %+v, spare width must go to tags", got)
+	}
+	got := layoutColumns(70, want)
+	if got.total() != 70 || got.tags < 12 || got.name < 18 || got.addr < 18 {
+		t.Errorf("tight: %+v, every column must keep a usable width", got)
+	}
+	got = layoutColumns(24, want)
+	if got.total() > 24 || got.tags != 0 || got.name == 0 || got.addr == 0 {
+		t.Errorf("tiny: %+v, name and address must survive", got)
+	}
+}
+
+func TestProfilesLineMarksTheCurrentOne(t *testing.T) {
+	m := sized(t, 100, 20)
+	top := view(m)[0]
+	if !strings.Contains(top, "home") || !strings.Contains(top, "work") || !strings.Contains(top, "vpn wireguard") {
+		t.Fatalf("profiles line = %q", top)
+	}
+	for _, n := range []string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta"} {
+		m.cfg.Profiles[n] = config.Profile{Name: n}
+	}
+	m.Update(tea.WindowSizeMsg{Width: 50, Height: 20})
+	if top = view(m)[0]; !strings.Contains(top, "work") || !strings.Contains(top, "+") {
+		t.Fatalf("a crowded line must keep the current profile and count the rest: %q", top)
+	}
+}
+
+func TestSearchLineShowsCountPositionAndOrder(t *testing.T) {
+	m := sized(t, 120, 20)
+	if line := lineWith(view(m), "/ search"); !strings.Contains(line, "2 servers") || strings.Contains(line, " of ") {
+		t.Fatalf("search line = %q", line)
+	}
+	press(m, "o")
+	if line := lineWith(view(m), "/ search"); !strings.Contains(line, "by name") {
+		t.Fatalf("the sort order must stay visible: %q", line)
+	}
+	p := m.profile()
+	for i := range 30 {
+		p.Servers = append(p.Servers, config.Server{ID: "x" + string(rune('A'+i)), Name: "node", Host: "h", User: "u"})
+	}
+	m.cfg.Profiles["work"] = p
+	m.applyFilter()
+	press(m, "j", "j")
+	if line := lineWith(view(m), "/ search"); !strings.Contains(line, "3 of 32 servers") {
+		t.Fatalf("a long list must show the cursor position: %q", line)
+	}
+}
+
+func TestAboutLinesDescribeTheSelectedServer(t *testing.T) {
+	for _, size := range [][2]int{{120, 30}, {80, 24}, {64, 18}} {
+		m := sized(t, size[0], size[1])
+		m.session.LastUsed = map[string]int64{"1": m.now().Unix() - 7200}
+		all := strings.Join(view(m), "\n")
+		for _, want := range []string{"through wireguard", "used 2h ago", "ssh deploy@10.0.1.12"} {
+			if !strings.Contains(all, want) {
+				t.Errorf("%v: lacks %q", size, want)
+			}
+		}
+	}
+	m := sized(t, 100, 24)
+	p := m.profile()
+	p.Servers[0].VPN = &config.VPNConf{Type: "trojan", ConfPath: "trojan://pw@h:443"}
+	m.cfg.Profiles["work"] = p
+	m.applyFilter()
+	if all := strings.Join(view(m), "\n"); !strings.Contains(all, "through its own trojan") || !strings.Contains(all, "has to wrap.") {
+		t.Fatalf("override and note:\n%s", all)
+	}
+	press(m, "i")
+	if all := strings.Join(view(m), "\n"); !strings.Contains(all, "Server details") || !strings.Contains(all, "Command") {
+		t.Fatalf("details dialog:\n%s", all)
+	}
+}
+
+func TestDialogOpensUnderTheListAndKeepsTheRow(t *testing.T) {
+	for _, size := range [][2]int{{120, 24}, {80, 24}} {
+		m := sized(t, size[0], size[1])
+		press(m, "j", "e")
+		lines := view(m)
+		row, title := -1, -1
+		for i, l := range lines {
+			if strings.Contains(l, "postgres@db.internal") && row < 0 {
+				row = i
+			}
+			if strings.Contains(l, "Edit server") {
+				title = i
+			}
+		}
+		if row < 0 || title < 0 || row > title {
+			t.Fatalf("%v: the edited row must stay visible above the form (row %d, title %d)", size, row, title)
+		}
+		if hints := lines[len(lines)-1]; !strings.Contains(hints, "save") || !strings.Contains(hints, "cancel") {
+			t.Fatalf("%v: dialog hints = %q", size, hints)
+		}
+	}
+}
+
+func TestFormErrorFocusesItsField(t *testing.T) {
+	m := sized(t, 100, 30)
+	press(m, "a", "new", "tab", "tab", "tab", "tab", "tab", "tab", "ctrl+s") // submit from the Note field
+	f := m.dialog.(*form)
+	if f.fields[f.focus].label != "Host" {
+		t.Fatalf("focus = %s, want the field with the error", f.fields[f.focus].label)
+	}
+	lines := view(m)
+	host := slices.IndexFunc(lines, func(l string) bool { return strings.Contains(l, "Host *") })
+	if host < 0 || !strings.Contains(lines[host+1], "Host is required") {
+		t.Fatalf("error not under Host:\n%s", strings.Join(lines, "\n"))
+	}
+	press(m, "x")
+	if f.err != nil {
+		t.Fatal("typing in the field must clear its error")
+	}
+}
+
+func TestStatusKeepsTheKeyHints(t *testing.T) {
+	m := sized(t, 120, 20)
+	press(m, "o")
+	lines := view(m)
+	n := len(lines)
+	if !strings.Contains(lines[n-2], "Sorted by name") || !strings.Contains(lines[n-1], "connect") {
+		t.Fatalf("status and hints:\n%s\n%s", lines[n-2], lines[n-1])
+	}
+}
+
+func TestPaletteShowsShortcuts(t *testing.T) {
+	m := sized(t, 120, 24)
+	press(m, ":")
+	if line := lineWith(view(m), "Connect"); !strings.Contains(line, "enter") {
+		t.Fatalf("palette row = %q", line)
+	}
+}
+
+// ssht draws no cursor or pointer of its own. The terminal's cursor is
+// always shown: on the selected row, or in the input that has focus.
+func TestTerminalCursorPointsAtTheSelection(t *testing.T) {
+	at := func(m *model) (string, int) {
+		lines := strings.Split(m.View(), "\n")
+		v := m.caret.Load()
+		if v == 0 {
+			t.Fatal("the cursor has no place in this view")
+		}
+		return ansi.Strip(lines[int(v>>20)&0xFFFFF]), int(v & 0xFFFFF)
+	}
+
+	m := sized(t, 100, 24)
+	if line, col := at(m); !strings.Contains(line, "api-prod") || col != 0 {
+		t.Fatalf("browse: cursor at col %d of %q, want the start of the selected row", col, line)
+	}
+	press(m, "j")
+	if line, _ := at(m); !strings.Contains(line, "db.internal") {
+		t.Fatalf("after j: cursor on %q", line)
+	}
+	if strings.Contains(ansi.Strip(m.View()), "▌") {
+		t.Fatal("ssht must not draw its own pointer")
+	}
+
+	press(m, "/", "a", "b")
+	line, col := at(m)
+	if want := strings.Index(line, "ab") + 2; !strings.Contains(line, "/ ab") || col != want {
+		t.Fatalf("search: cursor at col %d of %q, want %d", col, line, want)
+	}
+
+	press(m, "esc", "e")
+	if line, _ := at(m); !strings.Contains(line, "Name *") {
+		t.Fatalf("form: cursor on %q, want the focused field", line)
+	}
+	press(m, "esc", "p")
+	if line, _ := at(m); !strings.Contains(line, "work") || !strings.Contains(line, "current") {
+		t.Fatalf("picker: cursor on %q, want the selected item", line)
+	}
+	press(m, "esc", ":")
+	if line, _ := at(m); !strings.Contains(line, "type to filter") {
+		t.Fatalf("palette: cursor on %q, want its input", line)
+	}
+	press(m, "esc", "d")
+	if line, _ := at(m); !strings.Contains(line, "Delete server") {
+		t.Fatalf("confirm: cursor on %q, want the dialog", line)
+	}
+}
+
+func TestInputViewScrollsToTheCaret(t *testing.T) {
+	ti := newInput("example", "")
+	if got := inputView(ti, 20, true); !strings.HasPrefix(got, caretMark) || !strings.Contains(got, "example") {
+		t.Fatalf("empty focused input = %q", got)
+	}
+	ti.SetValue("abcdefghijklmnopqrstuvwxyz")
+	ti.CursorEnd()
+	got := inputView(ti, 10, true)
+	if text := ansi.Strip(got); text != "rstuvwxyz" || !strings.HasSuffix(got, caretMark) && !strings.Contains(got, caretMark) {
+		t.Fatalf("scrolled input = %q", text)
+	}
+	if text := ansi.Strip(inputView(ti, 10, false)); text != "abcdefghi…" {
+		t.Fatalf("unfocused input = %q", text)
+	}
+}
+
+func TestTagsGetDistinctColorsAndFitTheColumn(t *testing.T) {
+	servers := []config.Server{{Tags: []string{"prod", "api"}}, {Tags: []string{"staging", "api"}}, {Tags: []string{"db"}}}
+	palette := tagPalette(servers)
+	seen := map[lipgloss.AdaptiveColor]string{}
+	for _, tag := range []string{"prod", "api", "staging", "db"} {
+		if other, dup := seen[palette[tag]]; dup {
+			t.Errorf("%s and %s share a color although colors are left", tag, other)
+		}
+		seen[palette[tag]] = tag
+	}
+
+	m := testModel(t)
+	for _, w := range []int{0, 3, 8, 30} {
+		if got := ansi.StringWidth(m.tagsCell([]string{"prod", "api", "eu-west"}, w, lipgloss.NewStyle())); got != w {
+			t.Errorf("width %d: cell is %d wide", w, got)
+		}
+	}
+	if cell := ansi.Strip(m.tagsCell([]string{"prod", "api", "eu-west"}, 12, lipgloss.NewStyle())); !strings.HasPrefix(cell, "prod  api…") {
+		t.Errorf("cut cell = %q", cell)
+	}
+}
+
+// The list must keep its height while the cursor moves. A server with a note
+// used to take one more line under the list, which made the last row vanish.
+func TestListHeightDoesNotDependOnTheSelectedServer(t *testing.T) {
+	m := sized(t, 100, 30)
+	p := m.profile()
+	for i := range 40 {
+		note := ""
+		if i%2 == 0 {
+			note = "has a note"
+		}
+		p.Servers = append(p.Servers, config.Server{ID: fmt.Sprint("n", i), Name: fmt.Sprint("node-", i), Host: "h", User: "u", Note: note})
+	}
+	m.cfg.Profiles["work"] = p
+	m.applyFilter()
+
+	rows := m.listRows()
+	lastRow := func() string {
+		lines := view(m)
+		for i := len(lines) - 1; i >= 0; i-- {
+			if f := strings.Fields(lines[i]); len(f) > 0 && strings.HasPrefix(f[0], "node-") {
+				return f[0]
+			}
+		}
+		return ""
+	}
+	want := lastRow()
+	for i := 0; i < rows-1; i++ {
+		press(m, "j")
+		if m.listRows() != rows {
+			t.Fatalf("list height changed to %d on %q", m.listRows(), m.filtered[m.cursor].Name)
+		}
+		if got := lastRow(); got != want {
+			t.Fatalf("last visible row changed from %s to %s without scrolling", want, got)
 		}
 	}
 }

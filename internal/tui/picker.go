@@ -7,12 +7,14 @@ import (
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/sahilm/fuzzy"
 )
 
 type pickItem struct {
 	title    string
 	meta     string
+	key      string // shortcut, shown before the title
 	disabled bool
 }
 
@@ -111,8 +113,7 @@ func (p *picker) view(m *model, w, h int) string {
 		rows = append(rows, mutedStyle.Width(w).Render(p.note), "")
 	}
 	if p.filterable {
-		p.query.Width = max(w-3, 1)
-		rows = append(rows, accentStyle.Render("› ")+p.query.View(), "")
+		rows = append(rows, accentStyle.Render("/ ")+inputView(p.query, max(w-3, 1), true), "")
 	}
 	if len(p.matches) == 0 {
 		rows = append(rows, faintStyle.Render("No matches"))
@@ -123,24 +124,33 @@ func (p *picker) view(m *model, w, h int) string {
 	}
 	p.move(0)
 
-	metaW := 0
-	for _, i := range p.matches {
-		metaW = max(metaW, len([]rune(p.items[i].meta)))
+	metaW, keyW := 0, 0
+	for _, it := range p.items {
+		metaW = max(metaW, ansi.StringWidth(it.meta))
+		keyW = max(keyW, ansi.StringWidth(it.key))
 	}
 	metaW = min(metaW, w/2)
+	if keyW > 0 {
+		keyW += 2 // gap before the title
+	}
 
 	end := min(p.offset+p.rows, len(p.matches))
 	for row := p.offset; row < end; row++ {
 		it := p.items[p.matches[row]]
-		titleW := w - 2 - metaW - 1
-		line := fit(it.title, titleW) + " " + fit(it.meta, metaW)
+		titleW := max(w-2-keyW-metaW-1, 1)
+		shortcut, title, meta := fit(it.key, keyW), fit(it.title, titleW), fit(it.meta, metaW)
 		switch {
 		case row == p.cursor:
-			rows = append(rows, accentStyle.Background(colorSelBg).Render("▌ ")+selectedStyle.Render(line))
+			sel := selectedStyle
+			pointer := ""
+			if !p.filterable {
+				pointer = caretMark // a filterable picker keeps the cursor in its input
+			}
+			rows = append(rows, pointer+sel.Render("  ")+sel.Foreground(colorMuted).Render(shortcut)+sel.Bold(true).Render(title)+sel.Foreground(colorMuted).Render(" "+meta))
 		case it.disabled:
-			rows = append(rows, faintStyle.Render("  "+line))
+			rows = append(rows, faintStyle.Render("  "+shortcut+title+" "+meta))
 		default:
-			rows = append(rows, "  "+textStyle.Render(fit(it.title, titleW))+" "+faintStyle.Render(fit(it.meta, metaW)))
+			rows = append(rows, "  "+faintStyle.Render(shortcut)+textStyle.Render(title)+" "+faintStyle.Render(meta))
 		}
 	}
 	if len(p.matches) > p.rows {
