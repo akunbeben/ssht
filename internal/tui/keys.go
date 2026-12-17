@@ -14,6 +14,8 @@ var keys = struct {
 	VPNToggle, Keys, Install, Privacy       key.Binding
 	Actions, Help                           key.Binding
 	Quit, Clear, KeepFilter, Sort, SortDir  key.Binding
+	CopyCmd, History                        key.Binding
+	RenameProfile, DeleteProfile            key.Binding
 }{
 	Up:         bind("↑/k", "up", "up", "k"),
 	Down:       bind("↓/j", "down", "down", "j"),
@@ -42,6 +44,12 @@ var keys = struct {
 	Quit:       bind("q", "quit", "q"),
 	Clear:      bind("esc", "clear", "esc"),
 	KeepFilter: bind("tab", "keep filter", "tab"),
+	CopyCmd:    bind("y", "copy ssh command", "y"),
+	History:    bind("H", "import history", "H"),
+
+	// Palette only. They have no key so a slip cannot rename or delete.
+	RenameProfile: bind("", "rename profile"),
+	DeleteProfile: bind("", "delete profile"),
 }
 
 // Dialog bindings.
@@ -50,6 +58,8 @@ var (
 	keyNext   = bind("tab", "next", "tab", "down")
 	keyPrev   = bind("shift+tab", "prev", "shift+tab", "up")
 	keySubmit = bind("ctrl+s", "save", "ctrl+s")
+	keyCycle  = bind("ctrl+n", "next key", "ctrl+n")
+	keyCycleB = bind("ctrl+p", "previous key", "ctrl+p")
 	keyEnter  = bind("enter", "next", "enter")
 	keyChoose = bind("←/→ h/l", "change", "left", "right", "h", "l")
 	keyLeft   = bind("←/h", "previous option", "left", "h")

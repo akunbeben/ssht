@@ -3,11 +3,13 @@ package tui
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/atotto/clipboard"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/google/uuid"
 
@@ -66,15 +68,35 @@ func (m *model) serverForm(heading string, s config.Server) *form {
 
 	return newForm(heading, submit,
 		textField("Name", "api-prod", s.Name, "Shown in the list and used by search."),
-		textField("Host", "10.0.1.12 or example.com", s.Host, "Hostname or IP only."),
+		textField("Host", "10.0.1.12 or example.com", s.Host, "Hostname or IP. Pasting user@host:port fills User and Port too."),
 		textField("User", "deploy", s.User, ""),
 		textField("Port", "22", portText, ""),
-		textField("Key", "~/.ssh/id_ed25519", s.KeyPath, "Leave blank to use your default SSH identities."),
+		keyField(s.KeyPath),
 		textField("Tags", "prod, api", strings.Join(s.Tags, ", "), "Comma separated."),
 		textField("Note", "", s.Note, ""),
 		choiceField("VPN", vpnType, "Profile default uses this profile's VPN, if any.", append([]string{vpnInherit}, vpnTypes...)...),
 		withShowIf(textField("VPN config", "~/wg0.conf, ss://…, trojan://…", vpnConf, vpnConfHint), hasVPN),
 	)
+}
+
+// keyField is the private key path. ctrl+n steps through the keys in ~/.ssh.
+func keyField(value string) *field {
+	fd := textField("Key", "~/.ssh/id_ed25519", value, "Leave blank to use your default SSH identities.")
+	pubs, _ := k.ScanPubkeys()
+	for _, p := range pubs {
+		if priv := strings.TrimSuffix(p, ".pub"); fileExists(priv) {
+			fd.cycle = append(fd.cycle, shortPath(priv))
+		}
+	}
+	if fd.cycle != nil {
+		fd.hint = "ctrl+n steps through your keys in ~/.ssh. Leave blank to use your default SSH identities."
+	}
+	return fd
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 const vpnConfHint = "WireGuard .conf path, ss:// or trojan:// URL, or .ovpn path."
@@ -85,11 +107,17 @@ func withShowIf(fd *field, showIf func(f *form) bool) *field {
 }
 
 func serverFromForm(f *form, id string) (config.Server, error) {
+	// The host field also takes a pasted target. The other fields win when
+	// they are filled in.
+	user, host, pastedPort := splitTarget(f.value("Host"))
+	if u := f.value("User"); u != "" {
+		user = u
+	}
 	s := config.Server{
 		ID:      id,
 		Name:    f.value("Name"),
-		Host:    f.value("Host"),
-		User:    f.value("User"),
+		Host:    host,
+		User:    user,
 		Port:    22,
 		KeyPath: f.value("Key"),
 		Note:    f.value("Note"),
@@ -103,12 +131,18 @@ func serverFromForm(f *form, id string) (config.Server, error) {
 	case s.User == "":
 		return s, errors.New("User is required")
 	}
+	if pastedPort != 0 {
+		s.Port = pastedPort
+	}
 	if p := f.value("Port"); p != "" {
 		n, err := strconv.Atoi(p)
-		if err != nil || n < 1 || n > 65535 {
+		if err != nil {
 			return s, errors.New("Port must be a number from 1 to 65535")
 		}
 		s.Port = n
+	}
+	if s.Port < 1 || s.Port > 65535 {
+		return s, errors.New("Port must be a number from 1 to 65535")
 	}
 	for _, t := range strings.Split(f.value("Tags"), ",") {
 		if t = strings.TrimSpace(t); t != "" {
@@ -176,11 +210,13 @@ func (m *model) openSCP() tea.Cmd {
 		m.action = Action{Type: ActionSCP, Server: &s, Direction: dir, RemotePath: remote, LocalPath: local}
 		return nil, tea.Quit, nil
 	}
-	m.dialog = newForm("Transfer files · "+mask(s.Name, m.masked), submit,
+	f := newForm("Transfer files · "+mask(s.Name, m.masked), submit,
 		choiceField("Direction", "download", "Download copies from the server. Upload copies to it.", "download", "upload"),
 		textField("Remote path", "/var/log/app.log", "", ""),
-		textField("Local path", "~/Downloads/", ".", ""),
+		textField("Local path", "~/Downloads/", ".", "A relative path starts from the folder you opened ssht in."),
 	)
+	f.action = "transfer"
+	m.dialog = f
 	return nil
 }
 
@@ -227,14 +263,76 @@ func (m *model) openProfiles() tea.Cmd {
 	return nil
 }
 
+const profileNameHint = "Letters, numbers, dots, dashes, and underscores."
+
 func (m *model) newProfileForm(then func(m *model, name string) tea.Cmd) *form {
-	return newForm("New profile", func(m *model, f *form) (dialog, tea.Cmd, error) {
+	f := newForm("New profile", func(m *model, f *form) (dialog, tea.Cmd, error) {
 		name := f.value("Name")
 		if err := m.createProfile(name); err != nil {
 			return nil, nil, err
 		}
 		return nil, then(m, name), nil
-	}, textField("Name", "work", "", "Letters, numbers, dashes, and underscores."))
+	}, textField("Name", "work", "", profileNameHint))
+	f.action = "create"
+	return f
+}
+
+func (m *model) openRenameProfile() tea.Cmd {
+	f := newForm("Rename profile "+m.profileName, func(m *model, f *form) (dialog, tea.Cmd, error) {
+		cmd, err := m.renameProfile(f.value("Name"))
+		return nil, cmd, err
+	}, textField("Name", "work", m.profileName, profileNameHint))
+	f.action = "rename"
+	m.dialog = f
+	return nil
+}
+
+func (m *model) openDeleteProfile() tea.Cmd {
+	if len(m.cfg.Profiles) == 1 {
+		return m.setStatus(statusInfo, "This is the only profile, so it cannot be deleted")
+	}
+	m.dialog = &confirmDialog{
+		heading: "Delete profile",
+		body:    fmt.Sprintf("Delete profile %s and its %s?\nThis cannot be undone.", m.profileName, plural(len(m.profile().Servers), "server")),
+		danger:  true,
+		onYes:   func(m *model) (dialog, tea.Cmd) { return nil, m.deleteProfile() },
+	}
+	return nil
+}
+
+func (m *model) copyCommand() tea.Cmd {
+	s, _ := m.selected()
+	if err := clipboard.WriteAll(sshCommand(s, false)); err != nil {
+		return m.setStatus(statusErr, "Couldn't copy: "+err.Error())
+	}
+	return m.setStatus(statusOK, "Copied the ssh command for "+mask(s.Name, m.masked))
+}
+
+func (m *model) openImport() tea.Cmd {
+	found := m.pendingImports()
+	if len(found) == 0 {
+		return m.setStatus(statusInfo, "No new servers in your shell history for this profile")
+	}
+	names := make([]string, 0, 4)
+	for _, s := range found[:min(len(found), 3)] {
+		names = append(names, address(s, m.masked))
+	}
+	if len(found) > 3 {
+		names = append(names, fmt.Sprintf("and %d more", len(found)-3))
+	}
+	count := plural(len(found), "server")
+	p := newPicker("Import from shell history", []pickItem{
+		{title: "Import " + count + " into " + m.profileName},
+		{title: "Never suggest these again"},
+	}, func(m *model, i int) (dialog, tea.Cmd) {
+		if i == 0 {
+			return nil, m.importHistory()
+		}
+		return nil, m.skipHistory()
+	})
+	p.note = "Found " + strings.Join(names, ", ") + "."
+	m.dialog = p
+	return nil
 }
 
 func (m *model) openMove() tea.Cmd {

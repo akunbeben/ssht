@@ -25,7 +25,7 @@ func (m *model) applyFilter() {
 		id = s.ID
 	}
 	if m.filter.Value() == "" {
-		m.filtered = sortServers(m.profile().Servers, m.cfg.SortBy, m.cfg.SortDesc)
+		m.filtered = sortServers(m.profile().Servers, m.cfg.SortBy, m.cfg.SortDesc, m.session.LastUsed)
 	} else {
 		m.filtered = filterServers(m.profile().Servers, m.filter.Value())
 	}
@@ -148,6 +148,135 @@ func (m *model) switchProfile(name string) tea.Cmd {
 	m.cursor, m.offset = 0, 0
 	m.applyFilter()
 	return m.save(fmt.Sprintf("Switched to %s", name))
+}
+
+// renameProfile moves the current profile to a new name. Save removes the
+// old file because the old name is gone from the config.
+func (m *model) renameProfile(name string) (tea.Cmd, error) {
+	if name == m.profileName {
+		return nil, nil
+	}
+	if err := config.ValidateProfileName(name); err != nil {
+		return nil, err
+	}
+	if _, ok := m.cfg.Profiles[name]; ok {
+		return nil, fmt.Errorf("profile %q already exists", name)
+	}
+	old := m.profileName
+	p := m.cfg.Profiles[old]
+	p.Name = name
+	delete(m.cfg.Profiles, old)
+	m.cfg.Profiles[name] = p
+	m.cfg.LastProfile = name
+	m.profileName = name
+	if m.session.ImportProfile == old {
+		m.session.ImportProfile = name
+	}
+	return m.save(fmt.Sprintf("Renamed %s to %s", old, name)), nil
+}
+
+// deleteProfile removes the current profile and moves to the first one left.
+func (m *model) deleteProfile() tea.Cmd {
+	old := m.profileName
+	delete(m.cfg.Profiles, old)
+	m.profileName = m.profileNames()[0]
+	m.cfg.LastProfile = m.profileName
+	m.filter.SetValue("")
+	m.cursor, m.offset = 0, 0
+	m.applyFilter()
+	return m.save(fmt.Sprintf("Deleted profile %s", old))
+}
+
+// pendingImports returns the servers from shell history that the current
+// profile can still take.
+func (m *model) pendingImports() []config.Server {
+	if m.session.ImportProfile != m.profileName {
+		return nil
+	}
+	p := m.profile()
+	known := map[string]bool{}
+	for _, s := range p.Servers {
+		known[endpointKey(s)] = true
+	}
+	for _, k := range p.ImportExceptions {
+		known[k] = true
+	}
+	var out []config.Server
+	for _, s := range m.session.Imports {
+		if !known[endpointKey(s)] {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (m *model) importHistory() tea.Cmd {
+	found := m.pendingImports()
+	p := m.profile()
+	p.Servers = slices.Clone(p.Servers)
+	names := map[string]bool{}
+	for _, s := range p.Servers {
+		names[s.Name] = true
+	}
+	for _, s := range found {
+		base := s.Name
+		for i := 2; names[s.Name]; i++ {
+			s.Name = fmt.Sprintf("%s-%d", base, i)
+		}
+		names[s.Name] = true
+		p.Servers = append(p.Servers, s)
+	}
+	m.session.Imports = nil
+	return m.commit(p, "Imported "+plural(len(found), "server"))
+}
+
+func (m *model) skipHistory() tea.Cmd {
+	found := m.pendingImports()
+	p := m.profile()
+	p.ImportExceptions = slices.Clone(p.ImportExceptions)
+	for _, s := range found {
+		p.ImportExceptions = append(p.ImportExceptions, endpointKey(s))
+	}
+	m.session.Imports = nil
+	return m.commit(p, "History import will skip "+plural(len(found), "server"))
+}
+
+// syncFetched runs when the background download ends. Applying it is local
+// and quick, and it happens here so no edit can land in the middle of it.
+func (m *model) syncFetched(err error) tea.Cmd {
+	m.syncing = false
+	sync := m.session.Sync
+	changed := false
+	if err == nil {
+		changed, err = sync.Integrate()
+	}
+	if err == nil && changed {
+		err = m.reload()
+	}
+	if err != nil {
+		sync.Err = err.Error()
+		return m.setStatus(statusErr, "Sync failed: "+sync.Err+". Your servers are unchanged.")
+	}
+	sync.Err = ""
+	if changed {
+		return m.setStatus(statusOK, "Synced changes from another device")
+	}
+	return nil
+}
+
+// reload replaces the config in place with what is on disk. The caller of
+// Run holds the same pointer and sees the new data too.
+func (m *model) reload() error {
+	loaded, err := config.Load()
+	if err != nil {
+		return err
+	}
+	*m.cfg = *loaded
+	if _, ok := m.cfg.Profiles[m.profileName]; !ok {
+		m.profileName = m.cfg.LastProfile
+	}
+	m.applyFilter()
+	return nil
 }
 
 func (m *model) createProfile(name string) error {

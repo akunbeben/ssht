@@ -2,16 +2,20 @@ package tui
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/akunbeben/ssht/internal/config"
 )
 
-var vpnTypes = []string{"wireguard", "shadowsocks", "trojan", "openvpn"}
+// vpnTypes are the VPNs ssht can tunnel a connection through. OpenVPN is not
+// one of them, so it is not offered. A saved openvpn config still shows.
+var vpnTypes = []string{"wireguard", "shadowsocks", "trojan"}
 
 func port(s config.Server) int {
 	if s.Port == 0 {
@@ -85,6 +89,41 @@ func fit(s string, width int) string {
 	}
 	s = ansi.Truncate(s, width, "…")
 	return s + strings.Repeat(" ", max(width-ansi.StringWidth(s), 0))
+}
+
+// ago describes how long before now the unix time t was.
+func ago(now time.Time, t int64) string {
+	d := now.Sub(time.Unix(t, 0))
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	case d < 30*24*time.Hour:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+	}
+	return time.Unix(t, 0).Format("2006-01-02")
+}
+
+// splitTarget takes what a user may paste into the host field, such as
+// "ssh deploy@example.com:2222", and returns its parts. user is empty and
+// port is 0 when the text does not carry them.
+func splitTarget(text string) (user, host string, port int) {
+	host = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(text), "ssh "))
+	if at := strings.LastIndex(host, "@"); at > 0 {
+		user, host = host[:at], host[at+1:]
+	}
+	// A bare IPv6 address has several colons and no port.
+	if strings.HasPrefix(host, "[") || strings.Count(host, ":") == 1 {
+		if h, p, err := net.SplitHostPort(host); err == nil {
+			if n, err := strconv.Atoi(p); err == nil {
+				host, port = h, n
+			}
+		}
+	}
+	return user, strings.Trim(host, "[]"), port
 }
 
 func plural(n int, word string) string {

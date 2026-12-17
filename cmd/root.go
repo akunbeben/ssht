@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
@@ -20,13 +21,20 @@ import (
 var profileFlag string
 
 var rootCmd = &cobra.Command{
-	Use:   "ssht",
+	Use:   "ssht [server]",
 	Short: "Fast SSH launcher and server manager",
+	Long: `Fast SSH launcher and server manager.
+
+Run ssht to pick a server from the list. Run "ssht <server>" to connect
+straight away when the name matches one server. Otherwise the list opens
+with that search filled in.`,
 	// main prints the error once. Usage text would bury it, and it must stay
 	// out of ssh output when vpn-dial fails.
-	SilenceUsage:  true,
-	SilenceErrors: true,
-	RunE: func(cmd *cobra.Command, _ []string) error {
+	SilenceUsage:      true,
+	SilenceErrors:     true,
+	Args:              cobra.ArbitraryArgs,
+	ValidArgsFunction: completeServerNames,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := config.Load()
 		if err != nil {
 			return err
@@ -35,25 +43,138 @@ var rootCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		offerHistoryImport(cmd, cfg, profileName)
 
-		selectID := ""
+		session := &tui.Session{LastUsed: config.LoadUsage()}
+		if query := strings.Join(args, " "); query != "" {
+			if server, ok := matchServer(cfg.Profiles[profileName].Servers, query); ok {
+				return connect(cfg, profileName, server)
+			}
+			session.Filter = query
+		}
+
+		profile := cfg.Profiles[profileName]
+		found := newCandidates(profile, readHistoryEntries())
+		merged, _ := mergeImportedServers(profile, found, uuid.NewString)
+		session.Imports = merged.Servers[len(profile.Servers):]
+		session.ImportProfile = profileName
+
+		repo := openSyncRepo(cfg)
+		if repo != nil {
+			session.Sync = &tui.Sync{Fetch: repo.fetch, Integrate: repo.integrate, Err: readSyncError()}
+			defer startBackgroundPush()
+		}
+
 		for {
-			action, err := tui.Run(cfg, profileName, selectID)
+			action, err := tui.Run(cfg, profileName, session)
 			if err != nil {
 				return err
 			}
 			// The profile may have been switched in the TUI.
 			profileName = action.ProfileName
 			if action.Server != nil {
-				selectID = action.Server.ID
+				session.SelectID = action.Server.ID
 			}
 			if action.Type == tui.ActionNone {
 				return nil
 			}
-			pauseOnError(runAction(cfg, action))
+			err = runAction(cfg, action, session)
+			if err == nil && action.Type == tui.ActionSCP {
+				session.Notice = "Transfer finished"
+			}
+			pauseOnError(err)
 		}
 	},
+}
+
+var connectCmd = &cobra.Command{
+	Use:               "connect <server>",
+	Short:             "Connect to a server by name without opening the list",
+	Args:              cobra.MinimumNArgs(1),
+	ValidArgsFunction: completeServerNames,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		cfg, err := config.Load()
+		if err != nil {
+			return err
+		}
+		profileName, err := resolveProfile(cfg, profileFlag)
+		if err != nil {
+			return err
+		}
+		query := strings.Join(args, " ")
+		server, ok := matchServer(cfg.Profiles[profileName].Servers, query)
+		if !ok {
+			return fmt.Errorf("no single server in profile %q matches %q", profileName, query)
+		}
+		return connect(cfg, profileName, server)
+	},
+}
+
+// matchServer finds the server a typed name means: the one with that exact
+// name, or else the only one whose name contains it. Case does not matter.
+func matchServer(servers []config.Server, query string) (config.Server, bool) {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return config.Server{}, false
+	}
+	var partial []config.Server
+	for _, s := range servers {
+		name := strings.ToLower(s.Name)
+		if name == q {
+			return s, true
+		}
+		if strings.Contains(name, q) {
+			partial = append(partial, s)
+		}
+	}
+	if len(partial) == 1 {
+		return partial[0], true
+	}
+	return config.Server{}, false
+}
+
+func completeServerNames(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
+	cfg, err := config.Load()
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	profileName, err := resolveProfile(cfg, profileFlag)
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	var names []string
+	for _, s := range cfg.Profiles[profileName].Servers {
+		names = append(names, s.Name)
+	}
+	return names, cobra.ShellCompDirectiveNoFileComp
+}
+
+// connectingLine tells the user what is happening while ssh and the VPN set
+// up, which can take a few seconds with nothing else on screen.
+func connectingLine(s config.Server, profileVPN *config.VPNConf, privacy bool) string {
+	line := "Connecting"
+	if !privacy {
+		line += " to " + s.Name
+	}
+	vpnConf := profileVPN
+	if s.VPN != nil {
+		vpnConf = s.VPN
+	}
+	if vpnConf != nil {
+		vpnType := vpnConf.Type
+		if vpnType == "" {
+			vpnType = "wireguard"
+		}
+		line += " via " + vpnType
+	}
+	return line + "…"
+}
+
+// connect opens an ssh session and remembers that the server was used.
+func connect(cfg *config.Config, profileName string, s config.Server) error {
+	vpnConf := cfg.Profiles[profileName].VPN
+	fmt.Fprintln(os.Stderr, connectingLine(s, vpnConf, cfg.PrivacyMode))
+	_, _ = config.RecordUse(s.ID, time.Now())
+	return ssh.Connect(s, vpnConf, cfg.PrivacyMode)
 }
 
 // resolveProfile picks the profile named by the flag, or the last used one.
@@ -68,40 +189,8 @@ func resolveProfile(cfg *config.Config, flag string) (string, error) {
 	return name, nil
 }
 
-// offerHistoryImport asks to import SSH targets found in shell history that
-// the profile does not have yet.
-func offerHistoryImport(cmd *cobra.Command, cfg *config.Config, profileName string) {
-	profile := cfg.Profiles[profileName]
-	candidates := newCandidates(profile, readHistoryEntries())
-	if len(candidates) == 0 {
-		return
-	}
-	out := cmd.ErrOrStderr()
-	fmt.Fprintf(out, "Found %d new server(s) in shell history.\n", len(candidates))
-
-	switch {
-	case importHistoryPrompt(fmt.Sprintf("Import them to profile %q? [y/N] ", profileName)):
-		merged, summary := mergeImportedServers(profile, candidates, uuid.NewString)
-		cfg.Profiles[profileName] = merged
-		if err := config.Save(cfg); err != nil {
-			cfg.Profiles[profileName] = profile
-			fmt.Fprintf(out, "Couldn't save the import: %v\n", err)
-			return
-		}
-		fmt.Fprintf(out, "✓ imported %d server(s)\n", summary.Added)
-	case importHistoryPrompt("Skip these permanently? [y/N] "):
-		cfg.Profiles[profileName] = addImportExceptions(profile, candidates)
-		if err := config.Save(cfg); err != nil {
-			cfg.Profiles[profileName] = profile
-			fmt.Fprintf(out, "Couldn't save the skip list: %v\n", err)
-			return
-		}
-		fmt.Fprintln(out, "✓ servers added to skip list")
-	}
-}
-
 // runAction carries out what the user chose in the TUI.
-func runAction(cfg *config.Config, action tui.Action) error {
+func runAction(cfg *config.Config, action tui.Action, session *tui.Session) error {
 	profile := cfg.Profiles[action.ProfileName]
 	if action.Type == tui.ActionToggleVPN {
 		return toggleVPN(profile)
@@ -111,7 +200,9 @@ func runAction(cfg *config.Config, action tui.Action) error {
 	}
 	switch action.Type {
 	case tui.ActionConnect:
-		return ssh.Connect(*action.Server, profile.VPN, cfg.PrivacyMode)
+		err := connect(cfg, action.ProfileName, *action.Server)
+		session.LastUsed = config.LoadUsage()
+		return err
 	case tui.ActionSCP:
 		return ssh.Copy(*action.Server, profile.VPN, action.RemotePath, action.LocalPath, action.Direction == tui.SCPUpload)
 	}
@@ -141,6 +232,7 @@ func init() {
 	rootCmd.AddCommand(profileCmd)
 	rootCmd.AddCommand(serverCmd)
 	rootCmd.AddCommand(keyCmd)
+	rootCmd.AddCommand(connectCmd)
 }
 
 func toggleVPN(profile config.Profile) error {
@@ -164,12 +256,4 @@ func sortedProfileNames(cfg *config.Config) []string {
 	}
 	sort.Strings(names)
 	return names
-}
-
-func importHistoryPrompt(label string) bool {
-	fmt.Fprintf(os.Stderr, "%s", label)
-	reader := bufio.NewReader(os.Stdin)
-	ans, _ := reader.ReadString('\n')
-	ans = strings.ToLower(strings.TrimSpace(ans))
-	return ans == "y" || ans == "yes"
 }

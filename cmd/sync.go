@@ -73,6 +73,9 @@ var syncPushCmd = &cobra.Command{
 			return fmt.Errorf("git not initialized. Run 'ssht sync setup' first")
 		}
 
+		if err := excludeLocalFiles(dir); err != nil {
+			return err
+		}
 		if err := runGit(dir, "add", "."); err != nil {
 			return err
 		}
@@ -91,6 +94,7 @@ var syncPushCmd = &cobra.Command{
 			return fmt.Errorf("failed to push: %w", err)
 		}
 
+		writeSyncError(nil)
 		fmt.Println("✓ Configuration pushed successfully")
 		return nil
 	},
@@ -136,6 +140,27 @@ var syncPullCmd = &cobra.Command{
 	},
 }
 
+// syncAutoPushCmd is what ssht starts in the background when the TUI closes.
+var syncAutoPushCmd = &cobra.Command{
+	Use:    "auto-push",
+	Short:  "Commit and push config changes without output",
+	Hidden: true,
+	Args:   cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		cfg, err := config.Load()
+		if err != nil {
+			return err
+		}
+		repo := openSyncRepo(cfg)
+		if repo == nil {
+			return nil
+		}
+		err = repo.commitAndPush()
+		writeSyncError(err)
+		return err
+	},
+}
+
 func getRemoteBranch(dir string) string {
 	// Try to find default branch on origin
 	out, err := exec.Command("git", "-C", dir, "remote", "show", "origin").Output()
@@ -144,7 +169,8 @@ func getRemoteBranch(dir string) string {
 		for _, line := range lines {
 			if strings.Contains(line, "HEAD branch:") {
 				parts := strings.Fields(line)
-				if len(parts) >= 3 {
+				// An empty remote reports "(unknown)".
+				if len(parts) >= 3 && !strings.HasPrefix(parts[2], "(") {
 					return parts[2]
 				}
 			}
@@ -175,5 +201,6 @@ func init() {
 	syncCmd.AddCommand(syncSetupCmd)
 	syncCmd.AddCommand(syncPushCmd)
 	syncCmd.AddCommand(syncPullCmd)
+	syncCmd.AddCommand(syncAutoPushCmd)
 	syncPullCmd.Flags().BoolVarP(&syncPullForce, "force", "f", false, "force overwrite local changes with remote")
 }

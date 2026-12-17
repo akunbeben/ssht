@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -8,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/akunbeben/ssht/internal/config"
 )
@@ -48,18 +50,54 @@ func TestParseHistoryReadsVeryLongLines(t *testing.T) {
 	}
 }
 
-func TestAutoSyncOnlyForConfigCommands(t *testing.T) {
+func TestOnlyProfileAndServerCommandsSyncAroundTheirRun(t *testing.T) {
 	for c, want := range map[string]bool{
-		"ssht": true, "ssht server list": true, "ssht profile new": true,
-		"ssht version": false, "ssht sync pull": false, "ssht key list": false, "ssht vpn-dial": false,
+		"ssht server list": true, "ssht profile new": true,
+		"ssht": false, "ssht connect": false, "ssht version": false, "ssht sync pull": false, "ssht vpn-dial": false,
 	} {
 		cmd, _, err := rootCmd.Find(strings.Fields(c)[1:])
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := usesConfig(cmd); got != want {
-			t.Errorf("usesConfig(%q) = %v, want %v", c, got, want)
+		if got := syncsAround(cmd); got != want {
+			t.Errorf("syncsAround(%q) = %v, want %v", c, got, want)
 		}
+	}
+}
+
+func TestMatchServer(t *testing.T) {
+	servers := []config.Server{{ID: "1", Name: "api-prod"}, {ID: "2", Name: "api-staging"}, {ID: "3", Name: "DB"}, {ID: "4", Name: "api"}}
+	for query, want := range map[string]string{"db": "3", "API": "4", "staging": "2", "api-prod": "1", "prod": "1"} {
+		if got, ok := matchServer(servers, query); !ok || got.ID != want {
+			t.Errorf("matchServer(%q) = %q (ok=%v), want %q", query, got.ID, ok, want)
+		}
+	}
+	for _, query := range []string{"", "api-", "nope"} {
+		if got, ok := matchServer(servers, query); ok {
+			t.Errorf("matchServer(%q) = %q, want no single match", query, got.Name)
+		}
+	}
+}
+
+func TestConnectingLine(t *testing.T) {
+	s := config.Server{Name: "api"}
+	wg := &config.VPNConf{ConfPath: "~/wg0.conf"}
+	if got := connectingLine(s, nil, false); got != "Connecting to api…" {
+		t.Errorf("plain: %q", got)
+	}
+	if got := connectingLine(s, wg, false); got != "Connecting to api via wireguard…" {
+		t.Errorf("profile vpn: %q", got)
+	}
+	s.VPN = &config.VPNConf{Type: "trojan"}
+	if got := connectingLine(s, wg, true); got != "Connecting via trojan…" {
+		t.Errorf("masked with override: %q", got)
+	}
+}
+
+func TestMissingLines(t *testing.T) {
+	got := missingLines("# comment\n/state.json\n", []string{"/state.json", "/sessions/"})
+	if !slices.Equal(got, []string{"/sessions/"}) {
+		t.Fatalf("missing = %v", got)
 	}
 }
 
@@ -99,7 +137,7 @@ func TestAutoSyncKeepsLocalConfigOnConflict(t *testing.T) {
 	dir, _ := config.ConfigDir()
 	git(dir, "init")
 	git(dir, "remote", "add", "origin", remote)
-	autoPush(rootCmd, nil)
+	autoPush(serverListCmd, nil)
 
 	other := filepath.Join(root, "other")
 	git(root, "clone", remote, other)
@@ -110,7 +148,7 @@ func TestAutoSyncKeepsLocalConfigOnConflict(t *testing.T) {
 	git(other, "push", "origin", "HEAD")
 
 	// No conflict: device A picks up the change.
-	autoPull(rootCmd, nil)
+	autoPull(serverListCmd, nil)
 	cfg, err = config.Load()
 	if err != nil || len(cfg.Profiles["default"].Servers) != 1 {
 		t.Fatalf("pull did not apply the remote change: %v %+v", err, cfg)
@@ -127,7 +165,7 @@ func TestAutoSyncKeepsLocalConfigOnConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	autoPull(rootCmd, nil)
+	autoPull(serverListCmd, nil)
 	cfg, err = config.Load()
 	if err != nil {
 		t.Fatalf("a failed pull left an unreadable config: %v", err)
@@ -137,6 +175,23 @@ func TestAutoSyncKeepsLocalConfigOnConflict(t *testing.T) {
 	}
 	if out, _ := gitQuiet(dir, "status"); strings.Contains(out, "rebase in progress") {
 		t.Fatalf("repo left mid-rebase:\n%s", out)
+	}
+
+	// Per-device files stay out of the repository.
+	if _, err := config.RecordUse("b", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	writeSyncError(errors.New("offline"))
+	repo := openSyncRepo(cfg)
+	if committed, err := repo.commit("test"); err != nil || committed {
+		t.Fatalf("local state was committed: committed=%v err=%v", committed, err)
+	}
+	if readSyncError() != "offline" {
+		t.Fatal("sync error was not stored")
+	}
+	writeSyncError(nil)
+	if readSyncError() != "" {
+		t.Fatal("sync error was not cleared")
 	}
 }
 

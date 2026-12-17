@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/key"
@@ -9,6 +10,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/akunbeben/ssht/internal/config"
 	"github.com/akunbeben/ssht/internal/vpn"
 )
 
@@ -32,7 +34,11 @@ func (m *model) commands() []command {
 		{keys.Copy, "Duplicate server", true, (*model).openCopy},
 		{keys.Move, "Move server to profile", true, (*model).openMove},
 		{keys.Delete, "Delete server", true, (*model).openDelete},
+		{keys.CopyCmd, "Copy ssh command", true, (*model).copyCommand},
+		{keys.History, "Import servers from history", false, (*model).openImport},
 		{keys.Profiles, "Switch profile", false, (*model).openProfiles},
+		{keys.RenameProfile, "Rename profile", false, (*model).openRenameProfile},
+		{keys.DeleteProfile, "Delete profile", false, (*model).openDeleteProfile},
 		{keys.VPN, "Profile VPN settings", false, (*model).openVPN},
 		{keys.VPNToggle, "Toggle system VPN", false, (*model).toggleSystemVPN},
 		{keys.Keys, "SSH public keys", false, (*model).openKeys},
@@ -62,7 +68,8 @@ func (m *model) updateBrowse(msg tea.KeyMsg) tea.Cmd {
 			m.applyFilter()
 			return nil
 		}
-		return tea.Quit
+		// Esc closes things everywhere else, so it must not close the app.
+		return m.setStatus(statusInfo, "Press q to quit")
 	case key.Matches(msg, keys.Quit):
 		return tea.Quit
 	case key.Matches(msg, keys.Actions):
@@ -193,8 +200,18 @@ func (m *model) headerView(w int) string {
 	if m.masked {
 		badges = append(badges, warnStyle.Render("● masked"))
 	}
+	if n := len(m.pendingImports()); n > 0 {
+		badges = append(badges, accentStyle.Render(fmt.Sprintf("● %d new in history · H", n)))
+	}
 	if m.cfg.SyncEnabled {
-		badges = append(badges, mutedStyle.Render("● sync"))
+		switch {
+		case m.syncing:
+			badges = append(badges, mutedStyle.Render("● syncing"))
+		case m.session.Sync != nil && m.session.Sync.Err != "":
+			badges = append(badges, badStyle.Render("● sync failed"))
+		default:
+			badges = append(badges, mutedStyle.Render("● sync"))
+		}
 	}
 	right := strings.Join(badges, "  ")
 
@@ -257,13 +274,21 @@ func (m *model) columns(w int) columns {
 	c.name = min(c.name, 28) + 2
 	c.addr = min(c.addr, 36) + 2
 	w -= 2 // cursor marker
-	if w >= c.name+c.addr+12+8 {
-		c.vpn = 12
-		c.tags = w - c.name - c.addr - c.vpn
+	rest := w - c.name - c.addr
+
+	// The header already names the profile VPN. The column only earns its
+	// place when a server overrides it.
+	override := slices.ContainsFunc(m.filtered, func(s config.Server) bool { return s.VPN != nil })
+	switch {
+	case !override && rest >= 0:
+		c.tags = rest
 		return c
-	}
-	if w >= c.name+c.addr+12 {
-		c.vpn = w - c.name - c.addr
+	case override && rest >= 12+8:
+		c.vpn = 12
+		c.tags = rest - c.vpn
+		return c
+	case override && rest >= 12:
+		c.vpn = rest
 		return c
 	}
 	c.name = min(c.name, max(w/2, 8))
@@ -294,8 +319,11 @@ func (m *model) tableView(w, h int) string {
 	for i := m.offset; i < end; i++ {
 		s := m.filtered[i]
 		vpnName, source := effectiveVPN(s, vpnConf)
-		if vpnName == "" {
+		switch source {
+		case "":
 			vpnName = "–"
+		case "profile":
+			vpnName = "profile"
 		}
 		cells := []string{
 			fit(mask(s.Name, m.masked), c.name),
@@ -344,6 +372,9 @@ func (m *model) detailsView(w, h int) string {
 	}
 	if s.Note != "" && !m.masked {
 		lines = append(lines, row("Note", s.Note))
+	}
+	if t := m.session.LastUsed[s.ID]; t > 0 {
+		lines = append(lines, row("Used", ago(m.now(), t)))
 	}
 	lines = append(lines, "", faintStyle.Width(inner).Render(sshCommand(s, m.masked)))
 

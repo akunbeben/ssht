@@ -15,14 +15,21 @@ const (
 	sortAdded   = ""
 	sortName    = "name"
 	sortAddress = "address"
+	sortRecent  = "recent"
 )
 
-var sortModes = []string{sortAdded, sortName, sortAddress}
+var sortModes = []string{sortAdded, sortName, sortAddress, sortRecent}
 
-// sortServers returns a sorted copy. Search results keep relevance order instead.
-func sortServers(servers []config.Server, by string, desc bool) []config.Server {
+// sortServers returns a sorted copy. Search results keep relevance order
+// instead. lastUsed maps a server ID to the unix time of its last connection.
+func sortServers(servers []config.Server, by string, desc bool, lastUsed map[string]int64) []config.Server {
 	out := slices.Clone(servers)
 	switch by {
+	case sortRecent:
+		// Latest first. Servers never used keep their added order at the end.
+		slices.SortStableFunc(out, func(a, b config.Server) int {
+			return cmp.Compare(lastUsed[b.ID], lastUsed[a.ID])
+		})
 	case sortName:
 		slices.SortStableFunc(out, func(a, b config.Server) int {
 			return cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
@@ -43,7 +50,7 @@ func sortServers(servers []config.Server, by string, desc bool) []config.Server 
 }
 
 func sortLabel(by string, desc bool) string {
-	label := map[string]string{sortAdded: "date added", sortName: "name", sortAddress: "address"}[by]
+	label := map[string]string{sortAdded: "date added", sortName: "name", sortAddress: "address", sortRecent: "last used"}[by]
 	if label == "" {
 		label = by
 	}

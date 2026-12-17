@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/key"
@@ -16,6 +17,7 @@ type field struct {
 	input   textinput.Model
 	options []string
 	choice  int
+	cycle   []string // values that ctrl+n and ctrl+p step through
 	showIf  func(f *form) bool
 }
 
@@ -41,6 +43,7 @@ func choiceField(label, value, hint string, options ...string) *field {
 
 type form struct {
 	heading  string
+	action   string // what submitting does, shown in the key hints
 	fields   []*field
 	focus    int
 	err      error
@@ -48,7 +51,7 @@ type form struct {
 }
 
 func newForm(heading string, onSubmit func(m *model, f *form) (dialog, tea.Cmd, error), fields ...*field) *form {
-	f := &form{heading: heading, fields: fields, onSubmit: onSubmit}
+	f := &form{heading: heading, action: "save", fields: fields, onSubmit: onSubmit}
 	f.setFocus(0)
 	return f
 }
@@ -115,6 +118,14 @@ func (f *form) update(m *model, msg tea.KeyMsg) (dialog, tea.Cmd) {
 		return f, nil
 	case key.Matches(msg, keyPrev):
 		f.step(-1)
+		return f, nil
+	case fd.cycle != nil && key.Matches(msg, keyCycle, keyCycleB):
+		step := 1
+		if key.Matches(msg, keyCycleB) {
+			step = -1
+		}
+		fd.input.SetValue(cycleValue(fd.cycle, strings.TrimSpace(fd.input.Value()), step))
+		fd.input.CursorEnd()
 		return f, nil
 	case fd.options != nil && key.Matches(msg, keyFieldD):
 		f.step(1)
@@ -214,10 +225,38 @@ func (fd *field) render(focused bool, w int) string {
 	return faintStyle.Render("‹ ") + value + faintStyle.Render(" ›")
 }
 
+// cycleValue returns the value step places after current in values. A value
+// that is not in the list starts from the first or last one.
+func cycleValue(values []string, current string, step int) string {
+	i := slices.Index(values, current)
+	if i < 0 && step < 0 {
+		i = 0
+	}
+	return values[(i+step+len(values))%len(values)]
+}
+
+// lastField reports whether no visible field follows the focused one.
+func (f *form) lastField() bool {
+	for i := f.focus + 1; i < len(f.fields); i++ {
+		if f.visible(i) {
+			return false
+		}
+	}
+	return true
+}
+
 func (f *form) bindings() []key.Binding {
-	b := []key.Binding{keySubmit, keyNext}
-	if f.fields[f.focus].options != nil {
+	enter := bind("enter", "next", "enter")
+	if f.lastField() {
+		enter = bind("enter", f.action, "enter")
+	}
+	b := []key.Binding{enter, bind("ctrl+s", f.action, "ctrl+s")}
+	fd := f.fields[f.focus]
+	if fd.options != nil {
 		b = append(b, keyChoose)
+	}
+	if fd.cycle != nil {
+		b = append(b, keyCycle)
 	}
 	return append(b, keyClose)
 }
