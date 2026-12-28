@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/charmbracelet/x/term"
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 
@@ -35,6 +36,9 @@ with that search filled in.`,
 	Args:              cobra.ArbitraryArgs,
 	ValidArgsFunction: completeServerNames,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if err := needTerminal(); err != nil {
+			return err
+		}
 		cfg, err := config.Load()
 		if err != nil {
 			return err
@@ -92,6 +96,9 @@ var connectCmd = &cobra.Command{
 	Args:              cobra.MinimumNArgs(1),
 	ValidArgsFunction: completeServerNames,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if err := needTerminal(); err != nil {
+			return err
+		}
 		cfg, err := config.Load()
 		if err != nil {
 			return err
@@ -107,6 +114,16 @@ var connectCmd = &cobra.Command{
 		}
 		return connect(cfg, profileName, server)
 	},
+}
+
+// needTerminal keeps the interactive commands from running where nobody can
+// see or answer them. It points agents, which often have no terminal, to the
+// commands made for them.
+func needTerminal() error {
+	if term.IsTerminal(os.Stdin.Fd()) || term.IsTerminal(os.Stdout.Fd()) {
+		return nil
+	}
+	return errors.New("this command needs a terminal. Agents and scripts can run: ssht agent")
 }
 
 // matchServer finds the server a typed name means: the one with that exact
@@ -220,6 +237,24 @@ func pauseOnError(err error) {
 	bufio.NewReader(os.Stdin).ReadString('\n')
 }
 
+// exitError ends ssht with a chosen exit status. The text may be empty when
+// everything was already printed.
+type exitError struct {
+	code int
+	text string
+}
+
+func (e exitError) Error() string { return e.text }
+
+// ExitCode is the status ssht ends with after err.
+func ExitCode(err error) int {
+	var exit exitError
+	if errors.As(err, &exit) {
+		return exit.code
+	}
+	return 1
+}
+
 // Execute runs the root cobra command.
 func Execute() error {
 	return rootCmd.Execute()
@@ -233,6 +268,7 @@ func init() {
 	rootCmd.AddCommand(serverCmd)
 	rootCmd.AddCommand(keyCmd)
 	rootCmd.AddCommand(connectCmd)
+	rootCmd.AddCommand(agentCmd)
 }
 
 func toggleVPN(profile config.Profile) error {

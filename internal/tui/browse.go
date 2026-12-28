@@ -35,6 +35,7 @@ func (m *model) commands() []command {
 		{keys.Delete, "Delete server", true, (*model).openDelete},
 		{keys.CopyCmd, "Copy ssh command", true, (*model).copyCommand},
 		{keys.Install, "Install SSH key on server", true, (*model).openInstallKey},
+		{keys.AgentAccess, "Agent access", true, (*model).openAgentAccess},
 		{keys.Profiles, "Switch profile", false, (*model).openProfiles},
 		{keys.RenameProfile, "Rename profile", false, (*model).openRenameProfile},
 		{keys.DeleteProfile, "Delete profile", false, (*model).openDeleteProfile},
@@ -491,6 +492,9 @@ func (m *model) aboutView(w, n int) string {
 	}
 
 	var facts []string
+	if label := accessLabel(m.access, s, m.now()); label != "" {
+		facts = append(facts, "open to agents, "+label)
+	}
 	switch name, source := effectiveVPN(s, m.profile().VPN); source {
 	case "server":
 		facts = append(facts, "through its own "+name)
@@ -543,6 +547,11 @@ func (m *model) detailLines(s config.Server, width int) []string {
 	if t := m.session.LastUsed[s.ID]; t > 0 {
 		blocks = append(blocks, row("Last used", textStyle.Render(ago(m.now(), t))))
 	}
+	agents := "closed"
+	if label := accessLabel(m.access, s, m.now()); label != "" {
+		agents = label
+	}
+	blocks = append(blocks, row("Agents", textStyle.Render(agents)))
 	blocks = append(blocks, row("Command", mutedStyle.Render(sshCommand(s, m.masked))))
 	return strings.Split(strings.Join(blocks, "\n"), "\n")
 }

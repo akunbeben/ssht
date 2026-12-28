@@ -9,7 +9,7 @@ import (
 
 // LocalFiles are the paths in the config dir that belong to this device
 // only. Sync must leave them out.
-var LocalFiles = []string{"/state.json", "/sync-error", "/sessions/"}
+var LocalFiles = []string{"/state.json", "/sync-error", "/sessions/", "/agent/"}
 
 type localState struct {
 	LastUsed map[string]int64 `json:"last_used"` // server ID to unix seconds
@@ -51,5 +51,5 @@ func RecordUse(id string, at time.Time) (map[string]int64, error) {
 	if err != nil {
 		return used, err
 	}
-	return used, writeFileAtomic(path, data)
+	return used, WriteFileAtomic(path, data)
 }

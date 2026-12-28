@@ -120,7 +120,7 @@ type helpGroup struct {
 func helpGroups() []helpGroup {
 	return []helpGroup{
 		{"Move around", []key.Binding{keys.Up, keys.Down, keys.Top, keys.Bottom, keys.PageUp, keys.PageDown, keys.Search, keys.Clear}},
-		{"Server", []key.Binding{keys.Connect, keys.SCP, keys.Details, keys.Add, keys.Edit, keys.Copy, keys.Move, keys.Delete, keys.CopyCmd, keys.Install}},
+		{"Server", []key.Binding{keys.Connect, keys.SCP, keys.Details, keys.Add, keys.Edit, keys.Copy, keys.Move, keys.Delete, keys.CopyCmd, keys.Install, keys.AgentAccess}},
 		{"Profile and app", []key.Binding{keys.Profiles, keys.VPN, keys.VPNToggle, keys.History, keys.Keys, keys.Sort, keys.SortDir, keys.Privacy, keys.Actions, keys.Quit}},
 	}
 }

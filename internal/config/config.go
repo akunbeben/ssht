@@ -203,13 +203,13 @@ func Save(cfg *Config) error {
 	}
 
 	if plan.global != nil {
-		if err := writeFileAtomic(cfgPath, plan.global); err != nil {
+		if err := WriteFileAtomic(cfgPath, plan.global); err != nil {
 			return fmt.Errorf("write global config: %w", err)
 		}
 		cfg.savedGlobal = plan.global
 	}
 	for name, data := range plan.profiles {
-		if err := writeFileAtomic(filepath.Join(pDir, name+".json"), data); err != nil {
+		if err := WriteFileAtomic(filepath.Join(pDir, name+".json"), data); err != nil {
 			return fmt.Errorf("write profile %q: %w", name, err)
 		}
 		cfg.saved[name] = data
@@ -246,9 +246,9 @@ func ensureDirs() (cfgPath, profilesDir string, err error) {
 	return cfgPath, profilesDir, nil
 }
 
-// writeFileAtomic replaces path in one rename, so a crash never leaves a
+// WriteFileAtomic replaces path in one rename, so a crash never leaves a
 // half-written file behind.
-func writeFileAtomic(path string, data []byte) error {
+func WriteFileAtomic(path string, data []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp*")
 	if err != nil {
 		return err

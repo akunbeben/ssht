@@ -16,6 +16,7 @@ var keys = struct {
 	Quit, Clear, KeepFilter, Sort, SortDir  key.Binding
 	CopyCmd, History, Details               key.Binding
 	RenameProfile, DeleteProfile            key.Binding
+	AgentAccess                             key.Binding
 }{
 	Up:         bind("↑/k", "up", "up", "k"),
 	Down:       bind("↓/j", "down", "down", "j"),
@@ -47,6 +48,8 @@ var keys = struct {
 	CopyCmd:    bind("y", "copy ssh command", "y"),
 	History:    bind("H", "import history", "H"),
 	Details:    bind("i", "details", "i"),
+
+	AgentAccess: bind("A", "agent access", "A"),
 
 	// Palette only. They have no key so a slip cannot rename or delete.
 	RenameProfile: bind("", "rename profile"),

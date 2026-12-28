@@ -3,6 +3,8 @@ package tui
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -12,12 +14,15 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/akunbeben/ssht/internal/agent"
 	"github.com/akunbeben/ssht/internal/config"
 )
 
 func testModel(t *testing.T) *model {
 	t.Helper()
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	cfg := &config.Config{LastProfile: "work", Profiles: map[string]config.Profile{
 		"work": {Name: "work", VPN: &config.VPNConf{Type: "wg", ConfPath: "~/wg0.conf"}, Servers: []config.Server{
 			{ID: "1", Name: "api-prod", Host: "10.0.1.12", User: "deploy", Tags: []string{"prod"}, Note: "Main API box with a long note that has to wrap."},
@@ -47,7 +52,7 @@ func press(m *model, keys ...string) {
 
 func TestViewsFitTerminal(t *testing.T) {
 	m := testModel(t)
-	for _, open := range [][]string{nil, {"/", "a"}, {"e"}, {"a"}, {"v"}, {"S"}, {"d"}, {"m"}, {"p"}, {"?"}, {":"}, {"K"}, {"H"}, {"I"}} {
+	for _, open := range [][]string{nil, {"/", "a"}, {"e"}, {"a"}, {"v"}, {"S"}, {"d"}, {"m"}, {"p"}, {"?"}, {":"}, {"K"}, {"H"}, {"I"}, {"A"}, {"i"}} {
 		for _, size := range [][2]int{{140, 30}, {80, 24}, {40, 12}} {
 			m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
 			press(m, open...)
@@ -757,5 +762,125 @@ func TestListHeightDoesNotDependOnTheSelectedServer(t *testing.T) {
 		if got := lastRow(); got != want {
 			t.Fatalf("last visible row changed from %s to %s without scrolling", want, got)
 		}
+	}
+}
+
+func agentModel(t *testing.T) *model {
+	t.Helper()
+	m := testModel(t)
+	m.now = func() time.Time { return time.Date(2026, 12, 28, 10, 30, 0, 0, time.Local) }
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	return m
+}
+
+func TestAgentAccessOpensAndTurnsOff(t *testing.T) {
+	m := agentModel(t)
+	press(m, "A")
+	p := m.dialog.(*picker)
+	if len(p.items) != 3 {
+		t.Fatalf("closed server offers %v", p.items)
+	}
+	press(m, "j", "enter") // for 8 hours
+	if m.statusKind != statusOK || lineWith(view(m), "open to agents, until 18:30 · through") == "" {
+		t.Fatalf("status %q\n%s", m.status, strings.Join(view(m), "\n"))
+	}
+	saved, err := agent.LoadAccess()
+	if err != nil || saved["1"].Until != m.now().Add(8*time.Hour).Unix() {
+		t.Fatalf("saved %v, %v", saved, err)
+	}
+
+	press(m, "A", "j", "j", "j", "enter") // turn off
+	if saved, err = agent.LoadAccess(); err != nil || len(saved) != 0 {
+		t.Fatalf("after turn off: %v, %v", saved, err)
+	}
+	if lineWith(view(m), "open to agents") != "" {
+		t.Fatal("closed server still shows as open")
+	}
+	press(m, "i")
+	if l := lineWith(view(m), "Agents"); !strings.Contains(l, "closed") {
+		t.Fatalf("details row = %q", l)
+	}
+}
+
+func TestAgentAccessKeepsGrantsMadeElsewhere(t *testing.T) {
+	m := agentModel(t)
+	other := m.profile().Servers[1]
+	if err := agent.SaveAccess(agent.Access{}.Allow(other, m.now(), 0)); err != nil {
+		t.Fatal(err)
+	}
+	press(m, "A", "j", "j", "enter") // until turned off
+	saved, err := agent.LoadAccess()
+	if err != nil || len(saved) != 2 {
+		t.Fatalf("saved %v, %v", saved, err)
+	}
+	if lineWith(view(m), "open to agents, always") == "" {
+		t.Fatal(strings.Join(view(m), "\n"))
+	}
+}
+
+func TestAgentAccessExpires(t *testing.T) {
+	m := agentModel(t)
+	press(m, "A", "enter") // for 1 hour
+	start := m.now()
+	m.now = func() time.Time { return start.Add(time.Hour) }
+	m.status = ""
+	if lineWith(view(m), "open to agents") != "" {
+		t.Fatal("expired grant shows as open")
+	}
+	press(m, "A")
+	if p := m.dialog.(*picker); len(p.items) != 3 {
+		t.Fatalf("expired server offers %v", p.items)
+	}
+}
+
+func TestAgentAccessMasksTheName(t *testing.T) {
+	m := agentModel(t)
+	press(m, "*", "A")
+	if out := strings.Join(view(m), "\n"); strings.Contains(out, "api-prod") {
+		t.Fatal(out)
+	}
+	press(m, "enter")
+	if strings.Contains(m.status, "api-prod") || !strings.Contains(m.status, "open to agents") {
+		t.Fatalf("status = %q", m.status)
+	}
+}
+
+func TestAgentAccessNeedsAnID(t *testing.T) {
+	m := agentModel(t)
+	p := m.profile()
+	p.Servers = []config.Server{{Name: "bare", Host: "bare", User: "ops"}}
+	m.cfg.Profiles["work"] = p
+	m.applyFilter()
+	press(m, "A", "enter")
+	saved, err := agent.LoadAccess()
+	if m.statusKind != statusErr || err != nil || len(saved) != 0 {
+		t.Fatalf("status %q, saved %v, %v", m.status, saved, err)
+	}
+}
+
+func TestDamagedAgentAccessIsReportedAndKept(t *testing.T) {
+	m := agentModel(t)
+	dir, err := agent.Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "access.json")
+	if err := os.WriteFile(path, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.loadAccess(); err == nil {
+		t.Fatal("expected a load error")
+	}
+	m.Init()
+	if m.statusKind != statusErr || !strings.Contains(m.status, "parse agent access") {
+		t.Fatalf("status at start = %q", m.status)
+	}
+	m.status = ""
+	press(m, "A", "enter")
+	if m.statusKind != statusErr || !strings.Contains(m.status, "parse agent access") {
+		t.Fatalf("status on pick = %q", m.status)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "{broken" {
+		t.Fatalf("file changed: %q, %v", data, err)
 	}
 }

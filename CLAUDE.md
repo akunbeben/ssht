@@ -30,6 +30,7 @@ Run tests with `go test ./...`, or a single test with `go test ./internal/tui/ -
 - **`internal/tui/`** — Bubbletea model in `tui.go`. `browse.go` renders the server list; `commands()` drives both shortcuts and the action palette. Dialogs implement the `dialog` interface (`form`, `picker`, `confirmDialog`, `helpDialog`, `detailsDialog`). The screen is one layout at every width: profiles line, search line, server list, a few lines about the selected server, status line, key hints. Dialogs are not centered modals: `dialogBody` draws them under the list in place of those lines, and their key hints go in the footer. The look is deliberately plain: one accent color, no boxes, bars, or badges; the selected row is the only background. Colors live in `theme.go` as light/dark pairs. The app does not capture the mouse and draws no cursor of its own: inputs render through `inputView`, which leaves `caretMark` where the terminal's cursor belongs, and `caretWriter` moves the real cursor there after each frame. Data changes go through `ops.go`. `Session` carries state between runs of the TUI (cursor, last-used times, pending history imports, sync).
 - **`internal/vpn/`** — Multi-protocol VPN dialers: WireGuard (via gVisor userspace netstack), ShadowSocks, Trojan, OpenVPN. The WireGuard dialer runs entirely in userspace — no root required, no system-level tunnel interface. `dialer.go` selects protocol based on `VPNConf.Type`.
 - **`internal/ssh/`** — Builds `ssh` args and `exec`s the system `ssh` binary. Injects a `ProxyCommand` pointing to `ssht vpn-dial` when a VPN is configured. Server-level VPN overrides profile-level VPN. Also handles host key mismatch auto-repair.
+- **`internal/agent/`** — Rules for `ssht agent`, the commands AI agents use. Pure: grants per server (`access.go`), finding targets and quoting (`request.go`), the run log (`log.go`). Files live in `~/.ssht/agent/` through `store.go` and are never synced. `cmd/agent.go` is the shell around it, and `internal/ssh/remote.go` runs commands without a terminal over a shared connection. Agent commands must never prompt, guess a server name, change `known_hosts`, or print a VPN config, which can hold a password. `cmd/agent_guide.md` is what agents read, so update it when their commands change.
 - **`internal/key/`** — Scans `~/.ssh/` for public keys, generates ed25519 keys, copies to clipboard.
 
 ### VPN Isolation Flow
@@ -50,7 +51,7 @@ TUI: Connect with VPN
 
 ### Key TUI Keybindings
 
-`/` search, `Enter` connect, `i` details, `y` copy ssh command, `H` import history, `a/c/e/d` add/copy/edit/delete, `m` move, `p` profile switch, `v` VPN toggle, `K` pubkey manager, `I` install key on server, `*` privacy mask, `?` help.
+`/` search, `Enter` connect, `i` details, `y` copy ssh command, `H` import history, `a/c/e/d` add/copy/edit/delete, `m` move, `p` profile switch, `v` VPN toggle, `K` pubkey manager, `I` install key on server, `A` agent access, `*` privacy mask, `?` help.
 
 ## Release
 

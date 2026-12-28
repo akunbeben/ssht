@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/akunbeben/ssht/internal/agent"
 	"github.com/akunbeben/ssht/internal/config"
 )
 
@@ -179,6 +180,9 @@ func TestAutoSyncKeepsLocalConfigOnConflict(t *testing.T) {
 
 	// Per-device files stay out of the repository.
 	if _, err := config.RecordUse("b", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := agent.SaveAccess(agent.Access{"b": {}}); err != nil {
 		t.Fatal(err)
 	}
 	writeSyncError(errors.New("offline"))

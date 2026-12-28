@@ -12,6 +12,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/akunbeben/ssht/internal/agent"
 	"github.com/akunbeben/ssht/internal/config"
 )
 
@@ -84,6 +85,8 @@ type model struct {
 	action      Action
 	session     *Session
 	syncing     bool
+	access      agent.Access // servers open to agents, as last read from disk
+	accessErr   error        // why they could not be read
 	now         func() time.Time
 	caret       *atomic.Int64 // where the text cursor is, for caretWriter
 
@@ -102,6 +105,7 @@ func Run(cfg *config.Config, profileName string, session *Session) (Action, erro
 	m.applyFilter()
 	m.selectID(session.SelectID)
 	session.Filter = ""
+	_ = m.loadAccess() // Init reports a failure
 	// Ask the terminal to turn the wheel into arrow keys on this screen. The
 	// app does not capture the mouse, so the pointer and text selection stay
 	// the terminal's own.
@@ -208,6 +212,9 @@ func (m *model) Init() tea.Cmd {
 		s.Notice = ""
 	case s.Sync != nil && s.Sync.Err != "":
 		cmds = append(cmds, m.setStatus(statusErr, "Last sync failed: "+s.Sync.Err))
+	}
+	if m.accessErr != nil {
+		cmds = append(cmds, m.setStatus(statusErr, "Couldn't load agent access: "+m.accessErr.Error()))
 	}
 	if s.Sync != nil && s.Sync.Fetch != nil {
 		fetch := s.Sync.Fetch
