@@ -3,161 +3,178 @@
 [![Go Report Card](https://goreportcard.com/badge/github.com/akunbeben/ssht)](https://goreportcard.com/report/github.com/akunbeben/ssht)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-![ssht Banner](assets/banner.jpeg)
+![ssht](assets/banner.jpeg)
 
-ssht is a fast SSH launcher. Save your servers once, then find one with fuzzy search and press Enter to connect. You never need to remember hosts, users, ports, or keys again.
+ssht remembers your SSH servers, so you don't have to. Type part of a name, press Enter, and you are in. Your AI agents can use the same servers, but only the ones you open to them.
 
-Need a VPN to reach a server? ssht can tunnel just that SSH connection through WireGuard, ShadowSocks, or Trojan, without touching your system network.
+- **Fast**: `ssht api-prod` connects straight away. `ssht` alone opens a searchable list.
+- **VPN for one connection**: Reach a server through WireGuard, ShadowSocks, or Trojan. The rest of your system stays on its normal network, and you don't need sudo.
+- **Ready for AI agents**: Agents run commands and copy files without prompts. You choose the servers, and everything they run is logged.
+- **Synced**: Keep your servers the same on every device with a private Git repository.
 
-## Key Features
+## Install
 
-### Quick Connect
-- **Fuzzy search**: Find servers by name, host, user, tag, or note. Name matches come first. Press Enter to connect to the top match.
-- **Direct connect**: `ssht api-prod` connects straight away when the name matches one server. Tab completion lists your servers.
-- **Persistent TUI**: Returns to the server list after an SSH session exits.
-- **Auto-import**: Scans your shell history (zsh, bash, fish) for servers you already use. Press `H` in the list to import them.
-- **Host-key auto-repair**: Detects `REMOTE HOST IDENTIFICATION HAS CHANGED`, removes the stale host key, and retries once.
+macOS and Linux:
 
-### Organize Servers
-- **Profiles**: Group servers into contexts like `production`, `development`, or `personal`.
-- **Move/migrate**: Move servers between profiles from the TUI.
-- **Sorting**: Sort by date added, name, address, or last used.
-
-### Multi-Device Sync (Git-based)
-- **Git backend**: Sync your profiles across devices using any Git remote (GitHub, GitLab, etc.).
-- **Modular config**: Each profile is stored in its own file to minimize merge conflicts.
-- **Auto-sync**: Pulls in the background after the list opens and pushes in the background when you quit, so sync never slows you down.
-- **Private by design**: Use a private repository to keep your host data safe.
-
-### Isolated VPN per Connection (optional)
-Only the SSH connections started by ssht go through the VPN. The rest of your system stays on its normal network.
-- **WireGuard without sudo**: Runs in userspace using gVisor netstack. No system tunnel interface or global route changes.
-- **Shared WireGuard hub**: Multiple `ssht` instances using the same WireGuard config share one local tunnel, so concurrent tmux panes keep working.
-- **Other protocols**: ShadowSocks and Trojan are supported as per-connection proxy dialers.
-- **Per-server override**: Set a VPN for one server to override the profile-level VPN.
-
-### More Tools
-- **SCP transfers**: Press `S` to copy files or directories to and from the selected server, through its VPN when one is set.
-- **Key manager**: Generate, list, and copy public keys with `K`.
-- **Privacy masking**: Press `*` to hide hostnames, usernames, and VPN configs while streaming or recording. The setting is saved.
-
-## Installation
-
-### Shell One-liner (macOS/Linux)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/akunbeben/ssht/main/install.sh | sh
 ```
-The script verifies the download against the release checksums. Set `SSHT_INSTALL_DIR` to choose the install directory.
 
-### Go Installer
+The script checks the download against the release checksums. Set `SSHT_INSTALL_DIR` to choose where it goes.
+
+With Go:
+
 ```bash
 go install github.com/akunbeben/ssht@latest
 ```
 
-### Quick Build
+Windows: download the `.exe` from the [latest release](https://github.com/akunbeben/ssht/releases/latest), rename it to `ssht.exe`, and add its folder to your PATH. ssht uses the OpenSSH that comes with Windows.
+
+## Quick start
+
+1. Run `ssht`.
+2. Press `H` to import servers from your shell history, or `a` to add one.
+3. Press `/`, type part of a name, and press Enter to connect.
+
+When the SSH session ends, you are back in the list. Next time you can skip the list:
+
 ```bash
-make build
-make install # Adds ssht to /usr/local/bin
+ssht api-prod
 ```
 
-### Download Binaries
-Download the raw binary for your platform from the [Latest Releases](https://github.com/akunbeben/ssht/releases) page.
-- macOS/Linux: chmod +x ssht && mv ssht /usr/local/bin/
-- Windows: Add ssht.exe to your PATH.
+Part of the name is enough when it matches only one server. For tab completion, see `ssht completion --help`.
 
-## TUI Keybindings
+## Set up your AI agent
+
+Copy this prompt and paste it into your agent, such as Claude Code, Codex, or Cursor:
+
+```text
+Set up ssht so you can work on my SSH servers.
+
+1. Run `ssht agent guide`. If it fails, stop and tell me to install or update ssht from https://github.com/akunbeben/ssht
+2. Save the output, unchanged, as a global skill named "ssht":
+   - Claude Code: ~/.claude/skills/ssht/SKILL.md
+   - Other agents: the SKILL.md path in your own global skills folder
+   If you have no skills folder, add this line to your global instructions file and keep the rest of that file as it is:
+   "To work on my SSH servers, run `ssht agent guide` first and follow it."
+3. Run `ssht agent list` and tell me which servers are open to you.
+4. Do not open servers yourself. Show me the `ssht agent allow` command to run for one.
+```
+
+Or save the skill yourself. For Claude Code:
+
+```bash
+mkdir -p ~/.claude/skills/ssht
+ssht agent guide > ~/.claude/skills/ssht/SKILL.md
+```
+
+Repeat this after you update ssht, so the agent has the current guide.
+
+### Choose what agents can reach
+
+Every server is closed to agents until you open it. Press `A` on a server in the list, or use your terminal:
+
+```bash
+ssht agent allow api-staging            # for 8 hours
+ssht agent allow api-staging --for 1h
+ssht agent allow api-staging --always   # until you close it
+ssht agent deny api-staging             # close it now
+```
+
+Then just ask your agent, for example: "Check the disk space on api-staging."
+
+### See what they did
+
+```bash
+ssht agent log
+```
+
+The log keeps the commands and the scripts agents send, so they should not contain secrets. Access and logs stay on this device and are never synced.
+
+> [!IMPORTANT]
+> Access guards against mistakes. It does not stop a program that runs as you and can read your SSH keys. An agent can run any command on an open server that its SSH user can.
+
+### Commands for agents and scripts
+
+```bash
+ssht agent list
+ssht agent exec api-staging -- df -h
+ssht agent exec api-staging --stdin -- bash -s < check.sh
+ssht agent copy api-staging:/var/log/app.log ./app.log
+```
+
+Output and exit statuses come straight from the server. `ssht agent exec --help` explains the few that ssht adds.
+
+## Keys
+
+Press `?` in the list to see every key. These are the ones you will use most:
 
 | Key | Action |
 |---|---|
-| j/k, arrows | Navigate list |
-| / | Fuzzy search (Enter connects to the top match) |
-| Enter | Connect to server |
-| Ctrl+K or : | Action palette |
-| i | Server details (the lines under the list show the main ones) |
-| S | SCP transfer to/from server |
-| * | Toggle privacy masking |
-| o / O | Change sort (date added, name, address, last used) / Reverse sort |
-| p | Switch Profile |
-| a / c / e / d | Add / Copy / Edit / Delete server |
-| m | Move server between profiles |
-| v | Configure profile VPN |
-| V | Toggle system-wide VPN |
-| y | Copy the ssh command |
-| H | Import servers found in shell history |
-| K | Pubkey Manager |
-| I | Install SSH key on server (enter the password once) |
-| ? | Help Overlay |
-| q | Quit |
+| `/` | Search by name, address, tag, or note |
+| `Enter` | Connect |
+| `a` `e` `c` `d` | Add, edit, duplicate, or delete a server |
+| `i` | Show details |
+| `y` | Copy the ssh command |
+| `S` | Copy files to or from the server |
+| `I` | Install your SSH key on the server |
+| `A` | Open or close the server to AI agents |
+| `p` | Switch profile |
+| `m` | Move the server to another profile |
+| `v` | Set the VPN of the profile |
+| `*` | Hide names and addresses while you share your screen |
+| `Ctrl+K` | Find any action |
 
-Rename or delete the current profile from the action palette.
+Profiles keep groups of servers apart, such as `work` and `personal`. Start in one with `ssht -p work`.
 
-ssht uses your terminal's own text cursor and does not capture the mouse, so the cursor shape, the pointer, and text selection stay as you set them up. The wheel moves through the list in terminals that send arrow keys for it.
+## Connect through a VPN
 
-## Configuration & Sync
+Press `v` to set a VPN for the whole profile, or edit a server to give it its own. A server's own VPN wins.
 
-Settings are stored in `~/.ssht/`. Global settings live in `config.json`; each profile is stored separately in `profiles/{name}.json` to reduce Git merge conflicts.
+| Type | Value |
+|---|---|
+| WireGuard | Path to a config file, such as `~/vpn/wg0.conf` |
+| ShadowSocks | `ss://method:password@host:port` |
+| Trojan | `trojan://password@host:port?sni=server_name` |
 
-### Multi-Device Synchronization
-1. **Setup**: Create a private Git repository and link it:
-   ```bash
-   ssht sync setup git@github.com:username/my-ssht-config.git
-   ```
-2. **Push/Pull**: 
-   ```bash
-   ssht sync push  # Manual push
-   ssht sync pull  # Manual pull
-   ```
-   Note: ssht pulls and pushes automatically in the background when sync is enabled. A failed sync shows as `● sync failed` in the list header.
+Only SSH connections and file copies started by ssht go through it. Sessions that use the same WireGuard config share one tunnel.
 
-### VPN Configurations
-ssht supports profile-level VPN config and per-server overrides. Press `v` in the TUI to configure the profile VPN, or set a server-specific VPN while adding/editing a server.
+## Sync between devices
 
-#### Supported VPN config values
-- **WireGuard**: path to a `.conf` file, for example `~/vpn/wg0.conf`. Concurrent sessions using the same config share one local userspace hub.
-- **ShadowSocks**: `ss://method:password@host:port`
-- **Trojan**: `trojan://password@host:port?sni=server_name&allowInsecure=1`
+Create an **empty, private** Git repository, then connect it on your first device:
 
-#### How isolated WireGuard works
-When you connect to a server with a WireGuard VPN configured, ssht launches `ssh` with a hidden `ProxyCommand`. That proxy talks to a local hidden `ssht vpn-hub` process for the WireGuard config. The hub owns one userspace WireGuard device and opens TCP streams through it for each SSH session. System traffic is unaffected.
-
-### SCP Transfers
-Select a server and press `S`. Choose `Download` or `Upload`, then enter the remote and local paths. SCP uses the selected server's key, port, and isolated profile/server VPN automatically; the system-wide VPN does not need to be enabled.
-
-### Other Commands
 ```bash
-# Check version and build info
-ssht version
-
-# Use a specific profile
-ssht -p work
-
-# Connect without opening the list
-ssht api-prod
-ssht connect api-prod
-
-# Enable tab completion (zsh shown; bash and fish work the same way)
-ssht completion zsh > "${fpath[1]}/_ssht"
-
-# Import manual history file
-ssht server import-history --file ~/.zsh_history
+ssht sync setup git@github.com:you/ssht-config.git
+ssht sync push
 ```
+
+On every other device:
+
+```bash
+ssht sync setup git@github.com:you/ssht-config.git
+ssht sync pull --force   # replaces the servers saved on this device
+```
+
+From then on, ssht syncs in the background when you open and close the list. If the list says `sync failed`, run `ssht sync pull` to see why.
+
+Your private keys and WireGuard files are not synced, only the paths to them. ShadowSocks and Trojan URLs are synced with their passwords.
+
+## Good to know
+
+- Settings are in `~/.ssht/`, with one JSON file per profile in `~/.ssht/profiles/`.
+- When a server's host key has changed, connecting from the list or with `ssht <server>` removes the old key and tries again. If you did not expect the change, check the new key before you accept it. Agent commands stop instead and tell you.
+- ssht runs your system's own `ssh`, so your `~/.ssh/config` still applies.
 
 ## Development
 
+You need the Go version in [go.mod](go.mod).
+
 ```bash
-make build   # Build with symbols stripped for small binary size
-make run     # Build and launch immediately
-make test    # Run the tests
-make fmt     # Format source code
+make build   # build ./ssht
+make run     # build and start it
+make test    # run the tests
 ```
 
-## Platform Support
-- macOS: Native (Apple Silicon & Intel)
-- Linux: Native
-- Windows: Full support (uses Windows OpenSSH)
-
 ## License
-This project is licensed under the [MIT License](LICENSE).
 
----
-Built using Bubbletea, gVisor, and WireGuard.
+[MIT](LICENSE)
